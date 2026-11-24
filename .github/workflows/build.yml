@@ -32,9 +32,21 @@ concurrency:
 jobs:
   build-mac-arm64:
     name: macOS arm64
-    # macos-15 is Apple Silicon — required for a darwin-arm64 build. macos-14 was
-    # retired on 2026-11-02; a job that asks for it is rejected before its first step.
-    runs-on: macos-15
+    # A darwin-arm64 app, so it runs on Apple Silicon. The label matters: the
+    # plain `macos-NN` image is Intel and only the `-arm64` suffix is arm64. The
+    # runner-images readmes settle it — CHROMEWEBDRIVER is `chromedriver-mac-x64`
+    # on macos-26 and `chromedriver-mac-arm64` on macos-26-arm64. This job used
+    # macos-15, which is the Intel image, so every build so far cross-compiled
+    # the arm64 app on x64.
+    #
+    # It was also never given a runner, which is how v1.7.1 failed: the macOS job
+    # for tag v1.7.1 was requested at 2026-12-02T14:17Z and still had no runner
+    # after three attempts, while the same run's Windows job finished in 18
+    # minutes and its Linux job in 12. A job that asks for a *retired* image is
+    # rejected before its first step (macos-14 went on 2026-11-02), so a job that
+    # queues means the label resolved and no runner came free. That is a capacity
+    # question, not a retry one.
+    runs-on: macos-26-arm64
     timeout-minutes: 120
     # Authenticates api.github.com calls made by postinstall downloaders
     # (@vscode/ripgrep etc.) — anonymous requests from shared runner IPs
@@ -79,6 +91,23 @@ jobs:
       # ../VSCode-darwin-arm64 (sibling of the checkout, per build scripts).
       - name: Package macOS app
         run: node --max-old-space-size=8192 ./node_modules/gulp/bin/gulp.js vscode-darwin-arm64
+
+      # Building on a newer image can raise the floor of anything compiled at build
+      # time (native modules) even when Electron itself is unchanged, which would
+      # quietly drop users on older macOS. Print the floor instead of assuming it
+      # held: the image and its architecture (a cross-build would say x86_64 here
+      # and an arm64 app built from it deserves a second look), the app's
+      # Info.plist, and the minos of each bundled .node binary.
+      - name: Report minimum macOS
+        shell: bash
+        run: |
+          set +e
+          echo "image: macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)) $(uname -m); $(xcodebuild -version | head -1)"
+          APP=$(ls -d ../VSCode-darwin-arm64/*.app | head -1)
+          echo "app LSMinimumSystemVersion: $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist" 2>&1)"
+          find "$APP" -name '*.node' | head -20 | while read -r so; do
+            echo "  $(basename "$so"): minos $(otool -l "$so" | awk '/LC_BUILD_VERSION/{seen=1} seen && /minos/{print $2; exit}')"
+          done
 
       - name: Zip app
         run: |
