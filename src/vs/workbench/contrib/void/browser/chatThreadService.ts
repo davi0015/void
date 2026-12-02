@@ -682,6 +682,19 @@ export interface IChatThreadService {
 	createThread(): string;
 	switchToThread(threadId: string): Promise<void>;
 
+	/**
+	 * The model a thread runs with: what it last ran with, the pick waiting for its
+	 * next send, or — for a thread with neither — the window's Chat setting. A run
+	 * started for a thread the user is not looking at resolves here, not from the
+	 * visible chat's setting.
+	 */
+	getModelSelectionForThread(threadId: string | undefined): ModelSelection | null;
+	/**
+	 * A model picked in the visible chat. It is written to the thread that made the
+	 * pick, and to the setting as the default for a new chat.
+	 */
+	setModelSelectionForCurrentThread(modelSelection: ModelSelection): void;
+
 	// thread selector
 	deleteThread(threadId: string): void;
 	duplicateThread(threadId: string): Promise<string | undefined>;
@@ -1087,34 +1100,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// without disrupting the in-progress session.
 		}))
 
-		// Capture live dropdown changes as the chat's *draft*, so switching tabs
-		// round-trips a model picked for a message that has not been sent yet — and
-		// so a pick can never rewrite the run record (see the field comments on
-		// `ThreadType`). Without this listener an unsent change would be lost on tab
-		// switch, which is what #172 fixed; writing it into `lastUsedModelSelection`
-		// is what made a chat that *had* run show the pick instead of its run model.
-		//
-		// Races are benign: `switchToThread` itself calls
-		// `setModelSelectionOfFeature` which will fire this listener back, but
-		// by the time it fires `currentThreadId` is already the new thread and
-		// the equality check in `_setThreadModelSelectionField` skips the
-		// redundant write.
-		let lastSeenChatModel = this._settingsService.state.modelSelectionOfFeature['Chat']
-		this._register(this._settingsService.onDidChangeState(() => {
-			const current = this._settingsService.state.modelSelectionOfFeature['Chat']
-			const unchanged = (
-				(!lastSeenChatModel && !current) ||
-				(!!lastSeenChatModel && !!current
-					&& lastSeenChatModel.providerName === current.providerName
-					&& lastSeenChatModel.modelName === current.modelName)
-			)
-			if (unchanged) return
-			lastSeenChatModel = current
-			const threadId = this.state.currentThreadId
-			if (threadId && this.state.allThreads[threadId]) {
-				this._setThreadDraftModelSelection(threadId, current)
-			}
-		}))
+		// A pick is written to the thread that made it, by
+		// `setModelSelectionForCurrentThread` — not here. A listener on the Chat
+		// setting cannot tell the user picking a model in this chat from another
+		// window (or a validation pass) rewriting the same setting, so it retargeted
+		// whatever chat happened to be visible when that landed.
 
 		// Resume threads paused awaiting approval when the effective
 		// auto-approval level rises via the GLOBAL settings — the
@@ -2680,10 +2670,38 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 
 
-	private _currentModelSelectionProps = () => {
+	/**
+	 * The model a thread runs with.
+	 *
+	 * The thread owns its selection. `draftModelSelection` is what its dropdown
+	 * shows and what its next message is sent with; `lastUsedModelSelection` is
+	 * what its last message was sent with, and is the fallback once a send has
+	 * cleared the draft. The window's Chat setting is only the default for a
+	 * thread that has neither — a new chat, or one written before the record
+	 * existed — so a change there cannot retarget a chat that has a model of its
+	 * own, and a run resumed on a thread the user is not looking at cannot pick up
+	 * the model of the one they are.
+	 *
+	 * Validity is checked for the same reason the switch has always checked it: a
+	 * provider or model deleted since the thread last ran must not be handed to a
+	 * request. Falling through to the current default is what a switch would have
+	 * left in the dropdown.
+	 */
+	private _threadModelSelection(threadId: string | undefined): ModelSelection | null {
+		const featureName: FeatureName = 'Chat'
+		const fallback = this._settingsService.state.modelSelectionOfFeature[featureName] ?? null
+		const thread = threadId ? this.state.allThreads[threadId] : undefined
+		if (!thread) return fallback
+		for (const candidate of [thread.draftModelSelection, thread.lastUsedModelSelection]) {
+			if (candidate && this._isModelSelectionCurrentlyValid(candidate)) return candidate
+		}
+		return fallback
+	}
+
+	private _currentModelSelectionProps = (threadId?: string) => {
 		// these settings should not change throughout the loop (eg anthropic breaks if you change its thinking mode and it's using tools)
 		const featureName: FeatureName = 'Chat'
-		const modelSelection = this._settingsService.state.modelSelectionOfFeature[featureName]
+		const modelSelection = this._threadModelSelection(threadId)
 		const modelSelectionOptions = modelSelection ? this._settingsService.state.optionsOfModelSelection[featureName][modelSelection.providerName]?.[modelSelection.modelName] : undefined
 		return { modelSelection, modelSelectionOptions }
 	}
@@ -2772,19 +2790,22 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	/**
-	 * Persists whatever the dropdown currently shows as the outgoing thread's
-	 * draft. Without this, a chat that has never run (or one from before the run
-	 * record existed) has nothing for `_afterCurrentThreadChanged` to restore, and
-	 * keeps the model picked in whichever tab was used in between. The run record
-	 * is deliberately not written here — a switch is not evidence of a message
-	 * having run, and #172 wrote this draft into `lastUsedModelSelection`, which
-	 * made tabs show a model their last message never used.
+	 * Makes sure the outgoing thread owns the model it was showing.
+	 *
+	 * The value comes from the thread, not from the setting: a chat that has never
+	 * run (or one written before the run record existed) resolves to the window's
+	 * default, and a chat with a record keeps it. Writing the setting here instead
+	 * is what let a switch plant the incoming tab's model on the outgoing one.
+	 *
+	 * The run record is deliberately not written — a switch is not evidence of a
+	 * message having run, and #172 wrote this draft into `lastUsedModelSelection`,
+	 * which made tabs show a model their last message never used.
 	 */
 	private _rememberDraftModelSelectionForThread(threadId: string | null | undefined): void {
 		if (!threadId || !this.state.allThreads[threadId]) return
-		const current = this._settingsService.state.modelSelectionOfFeature['Chat']
-		if (!current) return
-		this._setThreadDraftModelSelection(threadId, current, { notify: false })
+		const shown = this._threadModelSelection(threadId)
+		if (!shown) return
+		this._setThreadDraftModelSelection(threadId, shown, { notify: false })
 	}
 
 	// Returns true iff `sel` points at a provider+model that still exists in
@@ -3080,7 +3101,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const callThisToolFirst = pending[0]
 
 		this._wrapRunAgentToNotify(
-			this._runChatAgent({ callThisToolFirst, threadId, ...this._currentModelSelectionProps() })
+			this._runChatAgent({ callThisToolFirst, threadId, ...this._currentModelSelectionProps(threadId) })
 			, threadId
 		)
 	}
@@ -3173,7 +3194,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// _runChatAgent will loop straight into a new LLM call with the rejected
 			// tool results in context.
 			this._wrapRunAgentToNotify(
-				this._runChatAgent({ threadId, ...this._currentModelSelectionProps() })
+				this._runChatAgent({ threadId, ...this._currentModelSelectionProps(threadId) })
 				, threadId
 			)
 		} else {
@@ -3352,7 +3373,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// we were draining. Without this, _runChatAgent would set the
 			// state back to 'idle'/'LLM', undoing the abort.
 			if (this.streamState[threadId] === undefined) return
-			await this._runChatAgent({ threadId, ...this._currentModelSelectionProps() })
+			await this._runChatAgent({ threadId, ...this._currentModelSelectionProps(threadId) })
 			})().finally(() => { this._concurrentResumeStartedOfThreadId.delete(threadId) }),
 			threadId
 		)
@@ -3736,6 +3757,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		}
 
 		const child = newThreadObject(undefined, seed)
+		// The model is inherited explicitly, because the thread now owns its selection:
+		// the child would otherwise resolve the window's Chat default at its first send,
+		// which is whatever tab happened to be visible rather than the parent's model
+		// (design §6: a child runs on its parent's model, one rung down the mode ladder
+		// being the only thing it does not inherit).
+		const inheritedModelSelection = this._threadModelSelection(parent.id)
+		if (inheritedModelSelection) child.draftModelSelection = inheritedModelSelection
 		// Indexed like any other thread. The index is what startup reads, so a child
 		// left out of it would be persisted and unreachable on the next launch, which
 		// is not "inspectable". Not pinned: `pinnedThreadIds` is the tab strip, and a
@@ -4373,7 +4401,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 						const outcome = await this._compactThread(
 							threadId,
 							{ compactPercent: AUTO_COMPACT_PERCENT, protectTurns: AUTO_COMPACT_PROTECT_TURNS },
-							{ handOffQueuedMessage: false, loggingName: 'Auto Compaction' },
+							{ handOffQueuedMessage: false, loggingName: 'Auto Compaction', modelSelection },
 						)
 						// Stop means stop: the user's interrupt cancelled the summarisation, so
 						// the turn ends here rather than sending the request it was making room for.
@@ -5274,12 +5302,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			m.scrollToBottom()
 		})
 
+		// The thread's model, resolved once for this send: the vision check below needs it and
+		// the run is started with it further down (a pick cannot change under the send it belongs to).
+		const modelProps = this._currentModelSelectionProps(threadId)
+
 		// Vision helper: if the primary model doesn't support vision and images
 		// are attached, describe them via a vision-capable helper model and inject
 		// the descriptions into the LLM-facing content.
 		const imageSelections = currSelns.filter(s => s.type === 'Image')
 		if (imageSelections.length > 0) {
-			const chatModelSelection = this._settingsService.state.modelSelectionOfFeature['Chat']
+			const chatModelSelection = modelProps.modelSelection
 			const { overridesOfModel } = this._settingsService.state
 			const primarySupportsVision = chatModelSelection
 				? getModelCapabilities(chatModelSelection.providerName, chatModelSelection.modelName, overridesOfModel).supportsVision === true
@@ -5331,7 +5363,6 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			}
 		}
 
-		const modelProps = this._currentModelSelectionProps()
 		if (modelSelectionOptionsOverride) {
 			modelProps.modelSelectionOptions = { ...modelProps.modelSelectionOptions, ...modelSelectionOptionsOverride }
 		}
@@ -5895,6 +5926,22 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._afterCurrentThreadChanged(threadId)
 	}
 
+	// The model a thread runs with — the same resolution a run, the dropdown and the
+	// compaction path use, so the three cannot disagree.
+	getModelSelectionForThread(threadId: string | undefined): ModelSelection | null {
+		return this._threadModelSelection(threadId)
+	}
+
+	// A pick made in the visible chat. It belongs to that thread; the setting follows
+	// so a new chat inherits it and the features synced to Chat (Apply, SCM) track it.
+	setModelSelectionForCurrentThread(modelSelection: ModelSelection): void {
+		const threadId = this.state.currentThreadId
+		if (threadId && this.state.allThreads[threadId]) {
+			this._setThreadDraftModelSelection(threadId, modelSelection)
+		}
+		this._settingsService.setModelSelectionOfFeature('Chat', modelSelection)
+	}
+
 	// Phase E — set currentThreadId WITHOUT touching the pinned tab strip.
 	// The strip is a stable user-curated set; reloads / startup restoration
 	// must not silently pin previously-unpinned threads or it produces the
@@ -5940,31 +5987,27 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			}
 		}
 
-		// Restore the dropdown to the run record: the model this thread's last
-		// message was actually sent with. Only a thread that has never run (or one
-		// written before the record existed) falls back to its draft, so a pick made
-		// on the chat — or a model visited in another tab — cannot displace what the
-		// chat ran with. Fire-and-forget: the switch already took effect visually;
-		// `setModelSelectionOfFeature` just updates settings state which the
-		// model-selector component listens to separately.
+		// Land on the model this chat runs with, and make the chat own it.
 		//
-		// Skip when there is nothing valid to restore — fresh thread, pre-feature
-		// thread, or a provider/model deleted or hidden since — leaving the current
-		// global selection alone so the user isn't surprised by a blank dropdown.
-		const thread = this.state.allThreads[threadId]
-		const run = thread?.lastUsedModelSelection
-		const draft = thread?.draftModelSelection
-		const saved = run && this._isModelSelectionCurrentlyValid(run) ? run
-			: draft && this._isModelSelectionCurrentlyValid(draft) ? draft
-				: undefined
-		if (saved) {
-			const current = this._settingsService.state.modelSelectionOfFeature['Chat']
-			const alreadyMatches = current
-				&& current.providerName === saved.providerName
-				&& current.modelName === saved.modelName
-			if (!alreadyMatches) {
-				this._settingsService.setModelSelectionOfFeature('Chat', saved)
-			}
+		// The thread resolves its own selection: the run record first (what its last
+		// message was actually sent with), then its draft (a pick waiting for a send),
+		// then the window's Chat setting for a chat that has never had a model of its
+		// own. Writing the resolved value back to the draft is what stops the two from
+		// disagreeing: a pick the switch superseded is dropped rather than left as
+		// something the dropdown shows but the next request would not use.
+		//
+		// The setting is updated too, as the default for new chats and for the features
+		// synced to Chat (Apply, SCM). Fire-and-forget: the switch already took effect
+		// visually, and the dropdown reads the thread.
+		const resolved = this._threadModelSelection(threadId)
+		if (!resolved) return
+		this._setThreadDraftModelSelection(threadId, resolved)
+		const current = this._settingsService.state.modelSelectionOfFeature['Chat']
+		const alreadyMatches = current
+			&& current.providerName === resolved.providerName
+			&& current.modelName === resolved.modelName
+		if (!alreadyMatches) {
+			this._settingsService.setModelSelectionOfFeature('Chat', resolved)
 		}
 	}
 
@@ -6827,7 +6870,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 */
 	getCompactionPlan({ turns }: { turns: number }): (CompactionPlan & { charsPerToken: number }) | null {
 		const thread = this.state.allThreads[this.state.currentThreadId]
-		const modelSelection = this._settingsService.state.modelSelectionOfFeature['Chat']
+		const modelSelection = this._threadModelSelection(this.state.currentThreadId)
 		if (!thread || !modelSelection) return null
 		const charsPerToken = this._convertToLLMMessagesService.getCharsPerToken(modelSelection.providerName, modelSelection.modelName)
 		// The ratio rides along because only the service can calibrate it; the
@@ -6859,12 +6902,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	private async _compactThread(
 		threadId: string,
 		{ compactPercent, protectTurns = 3 }: { compactPercent: number, protectTurns?: number },
-		{ handOffQueuedMessage, loggingName }: { handOffQueuedMessage: boolean, loggingName: string },
+		{ handOffQueuedMessage, loggingName, modelSelection: modelSelectionFromRun }: { handOffQueuedMessage: boolean, loggingName: string, modelSelection?: ModelSelection | null },
 	): Promise<CompactionOutcome> {
 		const thread = this.state.allThreads[threadId]
 		if (!thread || thread.messages.length < 10) return { status: 'failed', message: 'Not enough messages to compact.' }
 
-		const modelSelection = this._settingsService.state.modelSelectionOfFeature['Chat']
+		// A run passes the model it is running on, because a proactive pass in the
+		// middle of a turn must reason about the window and retention of the model that
+		// is about to send — not of one the user picked while it was streaming. The
+		// manual path passes nothing and gets the thread's own selection.
+		const modelSelection = modelSelectionFromRun ?? this._threadModelSelection(threadId)
 		if (!modelSelection) return { status: 'failed', message: 'No model selected for Chat.' }
 
 		const chatMessages = thread.messages
