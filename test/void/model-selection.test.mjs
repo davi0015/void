@@ -17,6 +17,15 @@
 // chats would remember a pick, and a chat with messages then kept showing a
 // model its last message never used.
 //
+// Two later scenarios cover what those records are *for*. Restoring the field
+// the dropdown renders is not the same thing as running on it: the last two
+// tests below assert on the model each request was actually sent with, for a
+// turn resumed after an approval and for a message sent to a chat that is not
+// the visible one. Both used to read the window's Chat setting at the moment
+// the request was built, so a chat resumed while another chat was visible
+// continued on that other chat's model — the dropdown showed one model and the
+// request carried another.
+//
 // The subject is the restore *request*, not the final dropdown value. The
 // settings service validates a selection against providers that are filled in,
 // and a test profile has no credentials; a restore that reaches
@@ -114,6 +123,97 @@ const readChat = (page, threadIds = []) => page.evaluate((ids) => {
 
 const switchTo = (page, threadId) => page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), threadId)
 const createThread = (page) => page.evaluate(() => globalThis.__voidChatThreadService.createThread())
+
+/**
+ * Waits until a thread's run reaches `wanted`, and reports what it reached.
+ * `undefined` waits for the run to end (the loop clears the stream state).
+ */
+const waitForStreamState = (page, threadId, wanted, timeoutMs = 60000) => page.evaluate(async ({ id, want, timeout }) => {
+	const svc = globalThis.__voidChatThreadService
+	const t0 = Date.now()
+	while (Date.now() - t0 < timeout) {
+		const now = String(svc.streamState[id]?.isRunning)
+		if (now === want) return now
+		await new Promise(r => setTimeout(r, 50))
+	}
+	return String(svc.streamState[id]?.isRunning)
+}, { id: threadId, want: String(wanted), timeout: timeoutMs })
+
+/**
+ * The agent-loop requests the stubbed transport was asked to send for one
+ * thread, oldest first. The request carries the model the run resolved, which is
+ * the subject: what the dropdown renders is a different question. Title
+ * generation is excluded — it is a second request about the same thread and a
+ * different behaviour.
+ */
+const requestsFor = async (page, threadId) => {
+	const all = JSON.parse(await h.capturedLLMRequests(page))
+	return all.filter(r =>
+		r?.logging?.loggingExtras?.threadId === threadId
+		&& String(r?.logging?.loggingName ?? '').startsWith('Chat - '))
+}
+
+/**
+ * Stops the settings service persisting or reloading for the rest of the
+ * scenario.
+ *
+ * The scenarios below need the *window's* Chat model to be a particular one
+ * while a request is built, and this profile cannot hold one on its own: every
+ * write is validated against the providers that have their keys filled in, none
+ * of which does, so the selection is nulled in memory, and the persisted copy it
+ * echoes back is null too. Neither is the subject of the test.
+ */
+const freezeSettings = (page) => page.evaluate(() => {
+	const settings = globalThis.__voidChatThreadService._settingsService
+	settings._storeState = Object.assign(async () => { }, { frozen: true })
+	settings._reloadExternalState = Object.assign(async () => { }, { frozen: true })
+	return settings._storeState.frozen === true && settings._reloadExternalState.frozen === true
+})
+
+/**
+ * Sets the window's Chat model, waits out the validation hooks a switch queues,
+ * then sets it again. Returns what a read of the setting reports.
+ *
+ * The second write is the point: `setModelSelectionOfFeature('Chat', …)` syncs
+ * Apply and SCM afterwards, and each of those writes re-validates the whole
+ * state — which nulls Chat again on a profile with no filled-in provider. Those
+ * run a few microtasks later, so a poke that only happened once is gone by the
+ * time a request is built.
+ */
+const pokeChatModel = async (page, selection) => {
+	await page.evaluate((sel) => { globalThis.__voidChatThreadService._settingsService.state.modelSelectionOfFeature['Chat'] = sel }, selection)
+	await h.sleep(250)
+	return page.evaluate((sel) => {
+		const settings = globalThis.__voidChatThreadService._settingsService
+		settings.state.modelSelectionOfFeature['Chat'] = sel
+		return settings.state.modelSelectionOfFeature['Chat']?.modelName ?? null
+	}, selection)
+}
+
+/** Puts a run record on a freshly created thread — the model its chat runs with. */
+const setRunModel = (page, threadId, selection) => page.evaluate(({ id, sel }) => {
+	const chat = globalThis.__voidChatThreadService
+	chat.state.allThreads[id] = { ...chat.state.allThreads[id], lastUsedModelSelection: sel }
+}, { id: threadId, sel: selection })
+
+/**
+ * Parks a thread's turn at an approval.
+ *
+ * The stubbed first request asks for a command, which the default auto-approve
+ * settings do not allow, so the loop pauses at `awaiting_user` exactly as it
+ * does for a user. Returns once the pause is observed, so the caller's "approve
+ * it now" is acting on a turn that really is waiting.
+ */
+const parkForApproval = async (page, threadId) => {
+	await h.stubLLM(page, 'the command ran', {
+		usage: { inputTokens: 1000, outputTokens: 100, totalTokens: 1100, requestCount: 1 },
+		toolCalls: [{ name: 'run_command', rawParams: { command: 'echo model-selection-resume' } }],
+	})
+	await page.evaluate(async (id) => {
+		await globalThis.__voidChatThreadService.addUserMessageAndStreamResponse({ userMessage: 'PAUSE-MARKER', threadId: id })
+	}, threadId)
+	return waitForStreamState(page, threadId, 'awaiting_user')
+}
 
 describe('model selection per thread', () => {
 
@@ -309,6 +409,107 @@ describe('model selection per thread', () => {
 			assert.equal(
 				fabricated, !h.expectedPersistence(),
 				`leaving a chat must not record a run it never had (lastUsed=${JSON.stringify(after.lastUsed)})`,
+			)
+		})
+	})
+
+	test('a turn paused for approval resumes on the model of its own chat', async (t) => {
+		await h.withScenario('model-selection/resume', async (s) => {
+			const page = s.page
+			const models = await findModels(page)
+			t.diagnostic(`models: ${JSON.stringify(models)}`)
+			assert.ok(models, 'fixture: no provider with two visible models')
+			const { x, y } = models
+
+			// Chat A runs on x.
+			const a = await createThread(page)
+			await setRunModel(page, a, x)
+			await switchTo(page, a)
+			assert.equal(await freezeSettings(page), true, 'fixture: settings could not be frozen')
+			assert.equal(await pokeChatModel(page, x), x.modelName, 'fixture: the window\'s Chat model must be A\'s while A runs')
+
+			// Its turn parks at the approval, mid-loop.
+			const parked = await parkForApproval(page, a)
+			t.diagnostic(`A after the first request: ${parked}`)
+			assert.equal(parked, 'awaiting_user', `fixture: A's turn did not park for approval (${parked})`)
+
+			// The user looks at another chat, which runs on y, and approves A's
+			// command from the notification without coming back to A. A real profile
+			// has B's model in effect at this moment; the fixture states that premise,
+			// proves it, and approves in one synchronous block.
+			const b = await createThread(page)
+			await setRunModel(page, b, y)
+			await switchTo(page, b)
+			const premise = await page.evaluate(({ id, sel }) => {
+				const chat = globalThis.__voidChatThreadService
+				chat._settingsService.state.modelSelectionOfFeature['Chat'] = sel
+				const globalModel = chat._settingsService.state.modelSelectionOfFeature['Chat']?.modelName ?? null
+				chat.approveLatestToolRequest(id)
+				return { globalModel }
+			}, { id: a, sel: y })
+			assert.equal(premise.globalModel, y.modelName, 'fixture: the window\'s Chat model must be the other chat\'s when the turn resumes')
+
+			const settled = await waitForStreamState(page, a, undefined)
+			const mine = await requestsFor(page, a)
+			t.diagnostic(`requests for A: ${JSON.stringify(mine.map(r => ({ model: r.modelSelection?.modelName, name: r.logging?.loggingName ?? null, n: r.logging?.loggingExtras?.nMessagesSent })))}`)
+
+			// Guards: the turn really resumed and sent its second request.
+			assert.equal(settled, 'undefined', `the resumed turn never ended (${settled})`)
+			assert.ok(mine.length >= 2, `the resumed turn sent no request after the approval (${mine.length})`)
+
+			// Control, in both directions: the parked turn's first request used A's
+			// model, so the capture and the fixture are wired to the right thread.
+			assert.equal(mine[0].modelSelection?.modelName, x.modelName, 'control: the parked turn did not run on its chat\'s model to begin with')
+
+			const resumedModel = mine[mine.length - 1].modelSelection?.modelName ?? null
+			const usedOwnModel = resumedModel === x.modelName
+			assert.equal(
+				usedOwnModel, h.expectedPersistence(),
+				`a resumed turn must be sent with the model of the chat it belongs to (own=${h.expectedPersistence()}, resumed with ${resumedModel}, window model was ${y.modelName})`,
+			)
+		})
+	})
+
+	test('a message sent to a chat that is not the visible one uses that chat\'s model', async (t) => {
+		await h.withScenario('model-selection/send-elsewhere', async (s) => {
+			const page = s.page
+			const models = await findModels(page)
+			assert.ok(models, 'fixture: no provider with two visible models')
+			const { x, y } = models
+
+			// Chat A has run on x; the user is looking at chat B, which runs on y.
+			const a = await createThread(page)
+			await setRunModel(page, a, x)
+			const b = await createThread(page)
+			await setRunModel(page, b, y)
+			await switchTo(page, b)
+			await h.stubLLM(page, 'reply accepted', {
+				usage: { inputTokens: 1000, outputTokens: 100, totalTokens: 1100, requestCount: 1 },
+			})
+			assert.equal(await freezeSettings(page), true, 'fixture: settings could not be frozen')
+			assert.equal(await pokeChatModel(page, y), y.modelName, 'fixture: the window\'s Chat model must be B\'s while B is visible')
+
+			// What a notification reply does: send to a thread that is not current.
+			// The premise is proved before the send and the send is awaited, so the run
+			// has started (and set its stream state) before the caller polls.
+			const premise = await page.evaluate(async (id) => {
+				const chat = globalThis.__voidChatThreadService
+				const globalModel = chat._settingsService.state.modelSelectionOfFeature['Chat']?.modelName ?? null
+				await chat.addUserMessageAndStreamResponse({ userMessage: 'REPLY-MARKER', threadId: id })
+				return { globalModel }
+			}, a)
+			assert.equal(premise.globalModel, y.modelName, 'fixture: the window\'s Chat model must be the other chat\'s when A is sent to')
+
+			const settled = await waitForStreamState(page, a, undefined)
+			const mine = await requestsFor(page, a)
+			t.diagnostic(`requests for A: ${JSON.stringify(mine.map(r => ({ model: r.modelSelection?.modelName ?? null, name: r.logging?.loggingName ?? null, n: r.logging?.loggingExtras?.nMessagesSent ?? null })))}`)
+			assert.equal(settled, 'undefined', `the send to A never ended (${settled})`)
+			assert.equal(mine.length, 1, `expected exactly one request on A, got ${mine.length}`)
+
+			const usedOwnModel = mine[0].modelSelection?.modelName === x.modelName
+			assert.equal(
+				usedOwnModel, h.expectedPersistence(),
+				`a message sent to a chat must run on that chat's model (own=${h.expectedPersistence()}, sent with ${mine[0].modelSelection?.modelName ?? null}, window model was ${y.modelName})`,
 			)
 		})
 	})

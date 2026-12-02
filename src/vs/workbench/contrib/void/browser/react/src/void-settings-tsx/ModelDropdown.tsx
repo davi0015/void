@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FeatureName, featureNames, isFeatureNameDisabled, ModelSelection, modelSelectionsEqual, ProviderName, providerNames, SettingsOfProvider, displayInfoOfProviderName } from '../../../../../../../workbench/contrib/void/common/voidSettingsTypes.js'
-import { useSettingsState, useRefreshModelState, useAccessor } from '../util/services.js'
+import { useSettingsState, useRefreshModelState, useAccessor, useChatThreadsState } from '../util/services.js'
 import { _VoidSelectBox, VoidCustomDropdownBox } from '../util/inputs.js'
 import { SelectBox } from '../../../../../../../base/browser/ui/selectBox/selectBox.js'
 import { IconWarning } from '../sidebar-tsx/SidebarChat.js'
@@ -25,13 +25,29 @@ const optionsEqual = (m1: ModelOption[], m2: ModelOption[]) => {
 const ModelSelectBox = ({ options, featureName, className }: { options: ModelOption[], featureName: FeatureName, className: string }) => {
 	const accessor = useAccessor()
 	const voidSettingsService = accessor.get('IVoidSettingsService')
+	const chatThreadsService = accessor.get('IChatThreadService')
+	// Re-renders on a switch and on a write to the current thread's model records.
+	const chatThreadsState = useChatThreadsState()
 
-	const selection = voidSettingsService.state.modelSelectionOfFeature[featureName]
-	const selectedOption = selection ? voidSettingsService.state._modelOptions.find(v => modelSelectionsEqual(v.selection, selection))! : options[0]
+	const settingSelection = voidSettingsService.state.modelSelectionOfFeature[featureName]
+	// A chat's model belongs to the chat. Rendering the Chat setting here instead is
+	// how the dropdown came to show one model while the request carried another: the
+	// setting is the window's, and a tab switch, a background run or another window
+	// can move it while this chat still runs on its own. Every other feature has no
+	// per-thread memory, so it keeps reading the setting.
+	const selection = featureName === 'Chat'
+		? chatThreadsService.getModelSelectionForThread(chatThreadsState.currentThreadId) ?? settingSelection
+		: settingSelection
+	const selectedOption = (selection
+		? voidSettingsService.state._modelOptions.find(v => modelSelectionsEqual(v.selection, selection))
+		: undefined) ?? options[0]
 
 	const onChangeOption = useCallback((newOption: ModelOption) => {
-		voidSettingsService.setModelSelectionOfFeature(featureName, newOption.selection)
-	}, [voidSettingsService, featureName])
+		// A pick in a chat is remembered on that chat, so leaving it and coming back
+		// cannot lose it to whatever the other tab was using.
+		if (featureName === 'Chat') chatThreadsService.setModelSelectionForCurrentThread(newOption.selection)
+		else voidSettingsService.setModelSelectionOfFeature(featureName, newOption.selection)
+	}, [voidSettingsService, chatThreadsService, featureName])
 
 	return <VoidCustomDropdownBox
 		options={options}
