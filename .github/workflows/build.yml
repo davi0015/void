@@ -32,21 +32,23 @@ concurrency:
 jobs:
   build-mac-arm64:
     name: macOS arm64
-    # A darwin-arm64 app, so it runs on Apple Silicon. The label matters: the
-    # plain `macos-NN` image is Intel and only the `-arm64` suffix is arm64. The
-    # runner-images readmes settle it — CHROMEWEBDRIVER is `chromedriver-mac-x64`
-    # on macos-26 and `chromedriver-mac-arm64` on macos-26-arm64. This job used
-    # macos-15, which is the Intel image, so every build so far cross-compiled
-    # the arm64 app on x64.
+    # A darwin-arm64 app, built on Apple Silicon. Which label is Apple Silicon is
+    # not obvious from its name, and the readme *filenames* mislead: `-arm64` is
+    # part of the image name there, never a YAML label. The mapping is the
+    # runner-images table, whose "YAML Label" column puts `macos-26` (and
+    # `macos-latest`) in the arm64 row and `macos-26-intel` / `macos-26-large` in
+    # the x64 one. A job asking for `macos-26-arm64` matches no runner and queues
+    # forever — visually the same as a job waiting for capacity, which is how the
+    # mistake survived a review.
     #
-    # It was also never given a runner, which is how v1.7.1 failed: the macOS job
-    # for tag v1.7.1 was requested at 2026-12-02T14:17Z and still had no runner
-    # after three attempts, while the same run's Windows job finished in 18
-    # minutes and its Linux job in 12. A job that asks for a *retired* image is
-    # rejected before its first step (macos-14 went on 2026-11-02), so a job that
-    # queues means the label resolved and no runner came free. That is a capacity
-    # question, not a retry one.
-    runs-on: macos-26-arm64
+    # `macos-15`, which this replaces, is the same architecture and near
+    # retirement, and that is how v1.7.1 failed: its macOS job never ran a single
+    # step. Requested 2026-12-02T14:17Z, still queued with `runner_id: null` after
+    # three attempts, while the same run's Windows job finished in 18 minutes and
+    # its Linux job in 12. A retired image is rejected before the first step
+    # (macos-14 went on 2026-11-02), so a queued job is either one the label
+    # matched with no runner free, or one the label never matched at all.
+    runs-on: macos-26
     timeout-minutes: 120
     # Authenticates api.github.com calls made by postinstall downloaders
     # (@vscode/ripgrep etc.) — anonymous requests from shared runner IPs
@@ -95,9 +97,9 @@ jobs:
       # Building on a newer image can raise the floor of anything compiled at build
       # time (native modules) even when Electron itself is unchanged, which would
       # quietly drop users on older macOS. Print the floor instead of assuming it
-      # held: the image and its architecture (a cross-build would say x86_64 here
-      # and an arm64 app built from it deserves a second look), the app's
-      # Info.plist, and the minos of each bundled .node binary.
+      # held: the image and its architecture (recorded, not assumed — the label
+      # names do not carry it), the app's Info.plist, and the minos of each
+      # bundled .node binary.
       - name: Report minimum macOS
         shell: bash
         run: |
