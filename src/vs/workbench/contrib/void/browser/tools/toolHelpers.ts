@@ -157,14 +157,24 @@ export const checkIfIsFolder = (uriStr: string) => {
 }
 
 export const validateEdits = (editsUnknown: unknown): Edit[] => {
-	if (typeof editsUnknown !== 'string') throw new Error(`Invalid LLM output format: edits must be a JSON string, but its type is "${typeof editsUnknown}".`)
+	// Two shapes reach here for the same value, and both are legitimate. Every tool parameter
+	// is declared a string to the provider, so the model is asked for the array encoded as
+	// JSON; some transports hand the parameter back already parsed. Rejecting the parsed one
+	// cost a turn with no way for the model to learn anything — it had sent exactly the array
+	// the description asked for, and the error answered "must be a JSON string".
 	let parsed: unknown
-	try {
-		parsed = JSON.parse(editsUnknown)
-	} catch (e) {
-		throw new Error(`Invalid LLM output format: edits must be valid JSON. Error: ${e}`)
+	if (Array.isArray(editsUnknown)) {
+		parsed = editsUnknown
+	} else if (typeof editsUnknown === 'string') {
+		try {
+			parsed = JSON.parse(editsUnknown)
+		} catch (e) {
+			throw new Error(`Invalid LLM output format: edits must be a JSON array, sent as a JSON string. The string did not parse: ${e}`)
+		}
+	} else {
+		throw new Error(`Invalid LLM output format: edits must be an array (sent as a JSON string), but its type is "${typeof editsUnknown}".`)
 	}
-	if (!Array.isArray(parsed)) throw new Error(`Invalid LLM output format: edits must be a JSON array, but got ${typeof parsed}.`)
+	if (!Array.isArray(parsed)) throw new Error(`Invalid LLM output format: edits must be a JSON array, but the value decodes to ${typeof parsed}.`)
 	const edits: Edit[] = []
 	for (let i = 0; i < parsed.length; i++) {
 		const item = parsed[i]
