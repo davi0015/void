@@ -313,8 +313,8 @@ export type BuiltinToolResultType = {
 	'write_scratch': { fsPath: string, bytes: number },
 	'delete_scratch': { fsPath: string },
 	// ---
-	'run_command': { result: string; resolveReason: TerminalResolveReason; },
-	'run_persistent_command': { result: string; resolveReason: TerminalResolveReason; },
+	'run_command': { result: string; resolveReason: TerminalResolveReason; elapsedMs: number },
+	'run_persistent_command': { result: string; resolveReason: TerminalResolveReason; elapsedMs: number },
 	'open_persistent_terminal': { persistentTerminalId: string },
 	'kill_persistent_terminal': {},
 	// --- terminal read ---
