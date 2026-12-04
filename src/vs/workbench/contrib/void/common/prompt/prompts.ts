@@ -356,15 +356,24 @@ You will be given instructions from the user, and may also receive a list of fil
 		// turn that batches N reads costs one round-trip instead of N, and prefix caching
 		// stays warm across the whole batch. Keep sequential tools for dependent steps
 		// where later arguments require earlier results.
-		// Auto-generate the read-only tool list from approvalTypeOfBuiltinToolName so this
-		// stays in sync when tools are added/removed. A tool is read-only iff it is NOT in
-		// approvalTypeOfBuiltinToolName (absence from that map is already how Void decides
-		// what's safe to auto-allow), which is the exact semantic we want here.
+		// Auto-generate the read-only tool list so it stays in sync when tools are
+		// added/removed. Two filters, and the second is the one that matters: the list may
+		// only name tools this call actually received, because capability is the schema and
+		// a name the model cannot call is a guaranteed failed call. The first filter —
+		// absence from `approvalTypeOfBuiltinToolName` — is the read-only semantic (that
+		// absence is already how Void decides what is safe to auto-allow), but on its own
+		// it is a proxy for "can be batched" that leaked: every delegation tool declares no
+		// approval type, so a child one rung below `orchestrator` was told it could call
+		// `run_subagent` and its four companions. `builtinToolNames` alone is the wrong
+		// input for a sentence about the current turn's tools.
+		const callableToolNames = new Set((tools ?? []).map(t => t.name))
 		const readOnlyToolNames = builtinToolNames
-			.filter(n => approvalTypeOfBuiltinToolName[n] === undefined)
+			.filter(n => callableToolNames.has(n) && approvalTypeOfBuiltinToolName[n] === undefined)
 			.map(n => `\`${n}\``)
 			.join(', ')
-		details.push(`Read-only tools (${readOnlyToolNames}) can be called in parallel in one turn when their arguments are independent — prefer batching them over issuing them one-at-a-time. Concrete example: when a search or list returns multiple files you want to inspect, call ALL the reads/lookups in ONE turn (one assistant message with multiple tool calls) — NOT one per turn. Per-turn reads compound input tokens for every subsequent call. Use separate turns only when a later tool's arguments depend on an earlier tool's result.`)
+		if (readOnlyToolNames) {
+			details.push(`Read-only tools (${readOnlyToolNames}) can be called in parallel in one turn when their arguments are independent — prefer batching them over issuing them one-at-a-time. Concrete example: when a search or list returns multiple files you want to inspect, call ALL the reads/lookups in ONE turn (one assistant message with multiple tool calls) — NOT one per turn. Per-turn reads compound input tokens for every subsequent call. Use separate turns only when a later tool's arguments depend on an earlier tool's result.`)
+		}
 		// Perf 2 — trimmed tool results hint. Older data-fetching tool outputs in the
 		// conversation history may have their bodies replaced with a short marker
 		// (starting with "[trimmed — ...]"). The model needs to know this is expected
