@@ -30,6 +30,13 @@ export type RunSubagentRequest = {
 	alias: string
 	/** The instruction. There is no agent catalogue: this text is the child's role. */
 	task: string
+	/**
+	 * The model to run the child on, `"provider/model"`. Absent means the parent's model,
+	 * which is the default and the behaviour before this argument existed. Supplied, it must
+	 * resolve to a configured model or the spawn is refused — an ignored route would leave
+	 * the parent believing a sweep ran cheap when it did not.
+	 */
+	model?: string
 }
 
 /**

@@ -148,6 +148,76 @@ export type ChildThreadSummary = {
 	/** How the last run ended. Absent on a child that has not finished a run yet. */
 	resultStatus?: SubagentStatus
 	task: string
+	/** What a running child is doing right now; null when it is not running. */
+	current: ChildCurrentStep | null
+	/** The model its last run was sent with, `provider/model`, when that is known. */
+	lastRunModel: string | null
+}
+
+/**
+ * The non-blocking "what is it doing" a manager needs on a running child.
+ *
+ * A child used to expose only alive/done, so a manager that could see a child was on the
+ * wrong path had no way to act on it: it could wait for a report it did not want, or
+ * cancel work that might have been about to finish. This is the missing middle — the
+ * current step and how long it has been on it.
+ *
+ * `detail` is the first string the tool's parameters carry (the command, the path), which
+ * is the part a reader recognises. It is clipped here rather than at the call site so the
+ * bound is one number.
+ */
+export type ChildCurrentStep = {
+	phase: 'tool' | 'model' | 'approval' | 'detached'
+	/** The tool being run, or null while the model is the one working. */
+	tool: string | null
+	detail: string
+	startedAt: string
+	elapsedMs: number
+}
+
+/**
+ * The fields this reads off the renderer's stream state, structurally.
+ *
+ * Structural rather than an import: the stream state lives in `browser/`, this module is in
+ * `common/`, and the mapping is pure — which is what lets the node tier exercise it.
+ */
+export type ChildStepStateLike = {
+	isRunning?: 'LLM' | 'tool' | 'awaiting_user' | 'waiting_tools' | 'idle' | undefined
+	toolInfo?: { toolName?: string, toolParams?: unknown }
+}
+
+const STEP_DETAIL_MAX_CHARS = 120
+
+const detailOf = (toolParams: unknown): string => {
+	if (!toolParams || typeof toolParams !== 'object') return ''
+	const firstString = Object.values(toolParams as Record<string, unknown>)
+		.find(value => typeof value === 'string' && value.trim().length > 0) as string | undefined
+	if (!firstString) return ''
+	const flat = firstString.replace(/\s+/g, ' ').trim()
+	return flat.length > STEP_DETAIL_MAX_CHARS ? `${flat.slice(0, STEP_DETAIL_MAX_CHARS)}…` : flat
+}
+
+/**
+ * Map one child's stream state to the peek, or null when it is not running.
+ *
+ * `idle` is a real state in the renderer (a thread with an interruptor and nothing to do),
+ * and it means the same thing as `undefined` here: no run to report.
+ */
+export const childCurrentStepOf = (
+	state: ChildStepStateLike | undefined,
+	startedAt: number | undefined,
+	now: number = Date.now(),
+): ChildCurrentStep | null => {
+	const phase = state?.isRunning
+	if (phase !== 'LLM' && phase !== 'tool' && phase !== 'awaiting_user' && phase !== 'waiting_tools') return null
+	const started = startedAt ?? now
+	return {
+		phase: phase === 'LLM' ? 'model' : phase === 'tool' ? 'tool' : phase === 'awaiting_user' ? 'approval' : 'detached',
+		tool: phase === 'tool' ? (state?.toolInfo?.toolName ?? null) : null,
+		detail: phase === 'tool' ? detailOf(state?.toolInfo?.toolParams) : '',
+		startedAt: new Date(started).toISOString(),
+		elapsedMs: Math.max(0, now - started),
+	}
 }
 
 /**

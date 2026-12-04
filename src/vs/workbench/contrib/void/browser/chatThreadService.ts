@@ -45,7 +45,7 @@ import { basename as resourceBasename, joinPath } from '../../../../base/common/
 import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
 import { isThreadImageUri, threadImageDir, threadImageUri } from '../common/threadImagePaths.js';
 import { deepCloneWithUris } from '../common/deepCloneWithUris.js';
-import { ChildThreadSeed, ChildThreadSummary, childThreadSeedOf, reportedSummaryOf, SubagentOutcome, SubagentStatus, isChildThread, withSubagentPreamble } from '../common/childThreadLinkage.js';
+import { ChildThreadSeed, ChildThreadSummary, childCurrentStepOf, childThreadSeedOf, reportedSummaryOf, SubagentOutcome, SubagentStatus, isChildThread, withSubagentPreamble } from '../common/childThreadLinkage.js';
 import { IDelegationService, CancelSubagentRequest, CollectSubagentsRequest, ContinueSubagentRequest, RunSubagentRequest, StartedSubagent } from '../common/delegationService.js';
 import { IEnvironmentService } from '../../../../platform/environment/common/environment.js';
 import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
@@ -333,6 +333,12 @@ export type ThreadType = {
 	// separation is the point of delegating.
 	resultSummary?: string;
 	resultStatus?: SubagentStatus;
+
+	// The model this child's last run was sent with, `provider/model`. Written when the
+	// run starts rather than at spawn, because a child can be continued on a different
+	// model and "what did this child run on" is a question about the run. Persisted with
+	// the rest of the linkage, so a restart can still answer it.
+	lastRunModel?: string;
 
 	// Ephemeral (not persisted) — computed during metadata-only reads by
 	// reading the first few message keys. Used by the UI as a label fallback
@@ -860,6 +866,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	// preserves the list for manual send-now. In-memory only, dropped with
 	// the thread.
 	private readonly _queuedMessagesOfThreadId = new Map<string, QueuedMessage[]>();
+
+	// When the current step of each running thread began, for the child peek. In memory
+	// because it is about a run: a reload has no runs to measure, and the first state a
+	// reloaded thread reaches re-arms it.
+	private readonly _stepStartedAtOfThreadId = new Map<string, number>();
 	private readonly _onDidChangeQueuedMessage = new Emitter<{ threadId: string }>();
 	readonly onDidChangeQueuedMessage: Event<{ threadId: string }> = this._onDidChangeQueuedMessage.event;
 	getQueuedMessages(threadId: string): QueuedMessage[] {
@@ -2471,6 +2482,17 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		const prev = this.streamState[threadId]
 		this.streamState[threadId] = state
+		// The peek's clock: a step is 'tool' or 'LLM', and both start when the state
+		// arrives. `tool` is set once per call (content updates go through the same
+		// transition), so an unconditional reset there is a per-tool start; `LLM` is set
+		// many times per request and only the first one after another phase is a start.
+		if (state?.isRunning === 'tool') {
+			this._stepStartedAtOfThreadId.set(threadId, Date.now())
+		} else if (state?.isRunning === 'LLM') {
+			if (prev?.isRunning !== 'LLM') this._stepStartedAtOfThreadId.set(threadId, Date.now())
+		} else {
+			this._stepStartedAtOfThreadId.delete(threadId)
+		}
 		this._onDidChangeStreamState.fire({ threadId })
 
 		// Fire an approval notification when transitioning to 'awaiting_user',
@@ -2817,6 +2839,48 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const providerSettings = this._settingsService.state.settingsOfProvider[sel.providerName]
 		if (!providerSettings) return false
 		return providerSettings.models.some(m => m.modelName === sel.modelName && !m.isHidden)
+	}
+
+	/**
+	 * Resolve a `provider/model` string a parent asked a child to run on.
+	 *
+	 * Refused rather than ignored. A silent fallback to the parent's model is exactly the
+	 * failure this argument exists to prevent, and the parent cannot see the child's requests
+	 * well enough to notice it; naming what is available is what lets the next call succeed.
+	 */
+	private _requestedChildModel(raw: string): ModelSelection {
+		const slash = raw.indexOf('/')
+		const providerName = slash > 0 ? raw.slice(0, slash).trim() : ''
+		const modelName = slash > 0 ? raw.slice(slash + 1).trim() : ''
+		if (!providerName || !modelName) {
+			throw new Error(`model must be "<provider>/<model>", e.g. "anthropic/claude-sonnet-4"; got "${raw}". ${this._availableModelList()}`)
+		}
+		const selection: ModelSelection = { providerName: providerName as ModelSelection['providerName'], modelName }
+		if (!this._isModelSelectionCurrentlyValid(selection)) {
+			throw new Error(`"${raw}" is not an available model, so the subagent was not started. ${this._availableModelList()}`)
+		}
+		return selection
+	}
+
+	/** The models a parent can route a child to, for an error the caller can act on. */
+	private _availableModelList(): string {
+		const all = Object.entries(this._settingsService.state.settingsOfProvider)
+			.flatMap(([providerName, provider]) => (provider?.models ?? [])
+				.filter(m => !m.isHidden)
+				.map(m => `${providerName}/${m.modelName}`))
+		if (all.length === 0) return 'No models are configured, so the subagent would run on nothing; ask the user to add one.'
+		const shown = all.slice(0, 20).join(', ')
+		return `Available models: ${shown}${all.length > 20 ? `, and ${all.length - 20} more` : ''}.`
+	}
+
+	/** Record what a child's run is sent with, so the peek can answer it after the turn. */
+	private _recordChildRunModel(childThreadId: string, selection: ModelSelection): void {
+		const thread = this.state.allThreads[childThreadId]
+		const label = `${selection.providerName}/${selection.modelName}`
+		if (!thread || thread.lastRunModel === label) return
+		const updated: ThreadType = { ...thread, lastRunModel: label }
+		this._setState({ allThreads: { ...this.state.allThreads, [childThreadId]: updated } })
+		this._storeThread(childThreadId, updated)
 	}
 
 
@@ -3762,8 +3826,15 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// which is whatever tab happened to be visible rather than the parent's model
 		// (design §6: a child runs on its parent's model, one rung down the mode ladder
 		// being the only thing it does not inherit).
-		const inheritedModelSelection = this._threadModelSelection(parent.id)
-		if (inheritedModelSelection) child.draftModelSelection = inheritedModelSelection
+		// A parent may name a model instead (M4): a mechanical sweep on a cheap tier and a
+		// review on a strong one is the point of fan-out, and inheriting silently is the
+		// failure the argument exists to prevent. Resolution happens before the thread
+		// exists, so a bad route is a tool error the parent can correct rather than a child
+		// that appears to run and fails at its first request.
+		const childModelSelection = request.model
+			? this._requestedChildModel(request.model)
+			: this._threadModelSelection(parent.id)
+		if (childModelSelection) child.draftModelSelection = childModelSelection
 		// Indexed like any other thread. The index is what startup reads, so a child
 		// left out of it would be persisted and unreachable on the next launch, which
 		// is not "inspectable". Not pinned: `pinnedThreadIds` is the tab strip, and a
@@ -3948,6 +4019,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				running: status === 'running',
 				resultStatus: status === 'running' ? undefined : status,
 				task: firstUser?.role === 'user' ? (firstUser.displayContent ?? firstUser.content ?? '') : '',
+				// What it is doing now, from the same state the child's row renders: one
+				// fact, two readers, and neither has to poll to get it.
+				current: childCurrentStepOf(this.streamState[child.id], this._stepStartedAtOfThreadId.get(child.id)),
+				lastRunModel: child.lastRunModel ?? null,
 			}
 		})
 	}
@@ -4017,6 +4092,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// spawn sees `running` rather than a child with no run at all.
 		this._runningChildIds.add(childThreadId)
 		this._collectedChildIds.delete(childThreadId)
+		const runSelection = this._threadModelSelection(childThreadId)
+		if (runSelection) this._recordChildRunModel(childThreadId, runSelection)
 		try {
 			return await this._runChildTurn(childThreadId, task)
 		} finally {
@@ -6276,6 +6353,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		// Clean up stream state and throttle scheduler to prevent memory leaks
 		delete this.streamState[threadId]
+		this._stepStartedAtOfThreadId.delete(threadId)
 		const throttleEntry = this._streamTextThrottle.get(threadId)
 		if (throttleEntry) {
 			throttleEntry.scheduler.dispose()
