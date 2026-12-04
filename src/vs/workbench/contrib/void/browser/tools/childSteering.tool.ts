@@ -125,9 +125,13 @@ It takes no arguments and does not wait for anything. Each entry gives the \`chi
 					? 'never finished a run'
 					: child.resultStatus
 			// The task is the child's first instruction, which is how a model recognises
-			// which child it is looking at — an id is not something it can recognise.
-			const task = child.task.replace(/\s+/g, ' ').trim()
-			const shortTask = task.length > 120 ? `${task.slice(0, 120)}…` : task
+			// which child it is looking at — an id is not something it can recognise. A child
+			// created before that instruction was recorded has none; an empty `task:` reads
+			// as a bug in the caller, so say what it is.
+			const task = (child.task ?? '').replace(/\s+/g, ' ').trim()
+			const shortTask = task.length === 0
+				? 'task unavailable'
+				: task.length > 120 ? `${task.slice(0, 120)}…` : task
 			return `- ${child.alias ?? '(unnamed)'} — ${state} — ${child.childThreadId}\n  task: ${shortTask}`
 		})
 		return `Subagents of this thread (${result.children.length}):\n${lines.join('\n')}`

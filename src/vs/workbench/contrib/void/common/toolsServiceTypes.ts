@@ -272,7 +272,11 @@ export type BuiltinToolCallParams = {
 	// The join. Handles are ids or aliases; the timeout bounds the wait and 0 reads the
 	// current status without waiting. Omitted handles are refused rather than defaulted
 	// to everything uncollected, which needs a delivered flag to be well defined.
-	'collect_subagent': { children: string[], timeoutSeconds: number },
+	//
+	// `childThreadId` and `alias` are the same two addresses `send_message` and
+	// `cancel_subagent` take, for the single-child case: three tools that address children
+	// should not teach three spellings. They are folded into `children` by `validateParams`.
+	'collect_subagent': { children: string[], childThreadId: string | null, alias: string | null, timeoutSeconds: number },
 	// The escape. Same addressing as send_message, scoped to the caller's own children.
 	'cancel_subagent': { childThreadId: string | null, alias: string | null },
 }
