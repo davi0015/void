@@ -263,7 +263,7 @@ export type BuiltinToolCallParams = {
 	// `task` is the child's whole role: there is no agent catalogue to choose from,
 	// so the instruction *is* the definition. `alias` is the name the parent will
 	// use to address this child again (`send_message`) and to read its card.
-	'run_subagent': { alias: string, task: string },
+	'run_subagent': { alias: string, task: string, model: string | null },
 	// Addressing is by id *or* alias, because the two fail differently: an alias is
 	// what the parent coined and can carry in prose, and the id is what `list_children`
 	// returns after a compaction has eaten the alias. Exactly one is required.

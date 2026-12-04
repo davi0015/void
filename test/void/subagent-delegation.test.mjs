@@ -894,6 +894,59 @@ describe('subagent delegation', () => {
 		})
 	})
 
+	test('a running child says what it is doing, and an unavailable model is refused', async (t) => {
+		await h.withScenario('subagent/peek', async (s) => {
+			const parent = await scenario(s.page)
+			// The child's first request is held open, so it is genuinely mid-run and its step
+			// is the model's turn rather than a tool's.
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: ALIAS, task: CHILD_MARKER, toolId: 'call-peek-spawn' })
+			assert.equal(spawned.rowType, 'success', `the spawn failed: ${JSON.stringify(spawned)}`)
+			const childId = spawned.handle?.childThreadId
+			assert.ok(childId, `the spawn recorded no handle: ${JSON.stringify(spawned)}`)
+
+			let running = false
+			for (let i = 0; i < 100; i++) {
+				running = await s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', childId)
+				if (running) break
+				await sleep(100)
+			}
+			assert.ok(running, 'the child never reached its model turn, so a peek would prove nothing')
+
+			// The peek. A manager that is told a child is "running" cannot act; this has to say
+			// what it is running on, or the cancel-and-respawn path is still a guess.
+			const listed = await s.page.evaluate(async ({ threadId }) => {
+				const svc = globalThis.__voidChatThreadService
+				await svc._runToolCall(threadId, 'list_children', 'call-peek-list', undefined, { preapproved: false, unvalidatedToolParams: {} })
+				const row = svc.state.allThreads[threadId].messages.find(m => m.role === 'tool' && m.id === 'call-peek-list')
+				return { type: row?.type, content: row?.content ?? '' }
+			}, { threadId: parent.id })
+
+			t.diagnostic(`peek: ${JSON.stringify(listed)}`)
+			assert.equal(listed.type, 'success', `list_children failed: ${listed.content.slice(0, 300)}`)
+			assert.match(listed.content, /now: waiting on the model \(\d+(\.\d+)?s\)/, `the step is not in the list: ${listed.content.slice(0, 400)}`)
+
+			// A route that cannot resolve is refused at the spawn, where the manager can pick
+			// another, and no child is created — a silent fallback would bill the cheap sweep to
+			// the parent's model and never say so.
+			const refused = await s.page.evaluate(async ({ threadId }) => {
+				const svc = globalThis.__voidChatThreadService
+				await svc._runToolCall(threadId, 'run_subagent', 'call-peek-model', undefined, {
+					preapproved: false,
+					unvalidatedToolParams: { alias: 'cheap', task: 'TASK-CHEAP', model: 'no-such-provider/no-such-model' },
+				})
+				const row = svc.state.allThreads[threadId].messages.find(m => m.role === 'tool' && m.id === 'call-peek-model')
+				return { type: row?.type, content: row?.content ?? '', children: Object.values(svc.state.allThreads).filter(x => x.parentThreadId === threadId).length }
+			}, { threadId: parent.id })
+
+			t.diagnostic(`refused model: ${JSON.stringify(refused)}`)
+			assert.equal(refused.type, 'tool_error', `an unavailable model was accepted: ${JSON.stringify(refused)}`)
+			assert.match(refused.content, /not an available model/, 'the refusal does not say why')
+			assert.equal(refused.children, 1, 'the refused spawn created a child anyway')
+		})
+	})
+
 	test('cancelling a child stops it and reports cancelled, not rejected', async (t) => {
 		await h.withScenario('subagent/cancel', async (s) => {
 			const parent = await scenario(s.page)
