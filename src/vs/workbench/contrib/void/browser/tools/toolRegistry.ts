@@ -31,6 +31,7 @@ import { searchHistoryToolCore } from './searchHistory.tool.js'
 import { loadSkillToolCore } from './loadSkill.tool.js'
 import { runSubagentToolCore } from './runSubagent.tool.js'
 import { listChildrenToolCore, sendMessageToolCore } from './childSteering.tool.js'
+import { cancelWakeToolCore, listWakesToolCore, wakeToolCore } from './wake.tool.js'
 
 
 export const toolDefinitionOfToolName: Partial<{ [T in BuiltinToolName]: ToolDefinitionCore<T> }> = {
@@ -64,6 +65,9 @@ export const toolDefinitionOfToolName: Partial<{ [T in BuiltinToolName]: ToolDef
 	cancel_subagent: cancelSubagentToolCore,
 	send_message: sendMessageToolCore,
 	list_children: listChildrenToolCore,
+	wake: wakeToolCore,
+	list_wakes: listWakesToolCore,
+	cancel_wake: cancelWakeToolCore,
 }
 
 

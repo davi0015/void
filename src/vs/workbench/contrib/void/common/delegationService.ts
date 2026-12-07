@@ -5,6 +5,7 @@
 
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js'
 import type { ChildThreadSummary, SubagentOutcome, SubagentStatus } from './childThreadLinkage.js'
+import type { AddWakeRuleRequest, WakeRuleView } from './wakeRules.js'
 import type { CollectedSubagent } from './toolsServiceTypes.js'
 
 // The seam between the delegation *tool* and the chat loop that runs a child.
@@ -145,6 +146,20 @@ export interface IDelegationService {
 
 	/** Stop one child, keeping its files. Throws when it is not running. */
 	cancelSubagent(request: CancelSubagentRequest): { childThreadId: string, status: SubagentStatus }
+
+	/**
+	 * Arm a wake rule: a turn starts by itself when the watched children settle.
+	 *
+	 * Resolution and validation happen here, before anything is stored, because a
+	 * rule that names a child it cannot watch is a promise the harness cannot keep.
+	 */
+	addWakeRule(request: AddWakeRuleRequest): WakeRuleView
+
+	/** The rules armed on a thread, with the children's current statuses. */
+	listWakeRules(parentThreadId: string): WakeRuleView[]
+
+	/** Disarm a rule. Stops the turn it would have started, never the children. */
+	cancelWakeRule(parentThreadId: string, wakeId: string): { wakeId: string, cancelled: true }
 }
 
 export const IDelegationService = createDecorator<IDelegationService>('voidDelegationService')

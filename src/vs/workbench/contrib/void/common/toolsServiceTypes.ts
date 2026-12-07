@@ -8,6 +8,7 @@ import type { ChildThreadSummary, SubagentOutcome, SubagentStatus } from './chil
 // import would close a runtime cycle. Erased at compile time, and `ChatMode` is a
 // string union, so nothing about this file is worse for it.
 import type { ChatMode } from './voidSettingsTypes.js';
+import type { WakeAttach, WakeMode, WakeRuleView } from './wakeRules.js';
 
 
 
@@ -66,7 +67,7 @@ export const toolApprovalTypes = new Set<ToolApprovalType>([
 // not a consequence of the approval table above: delegation needs no approval, so
 // graded by approval alone it would land with the read-only tools and let a `gather`
 // investigation spawn a child that can write. What separates them is what they *do*.
-export const delegationToolNames = new Set<BuiltinToolName>(['run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent'])
+export const delegationToolNames = new Set<BuiltinToolName>(['run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent', 'wake', 'list_wakes', 'cancel_wake'])
 
 
 // ===== Rungs: which tools a mode is offered =====
@@ -102,6 +103,9 @@ export const levelOfBuiltinToolName: { [T in BuiltinToolName]: ToolLevel } = {
 	'run_command': 2, 'run_persistent_command': 2, 'open_persistent_terminal': 2, 'kill_persistent_terminal': 2,
 	// --- 3: starts or steers another agent ---
 	'run_subagent': 3, 'send_message': 3, 'list_children': 3, 'collect_subagent': 3, 'cancel_subagent': 3,
+	// Wakes are delegation observed later rather than a new kind of effect: arming one
+	// starts nothing, and the turn it starts is gated like any other turn.
+	'wake': 3, 'list_wakes': 3, 'cancel_wake': 3,
 }
 
 // Same scale for modes. `normal` is below every tool on purpose: it has none. Total
@@ -277,6 +281,11 @@ export type BuiltinToolCallParams = {
 	// `cancel_subagent` take, for the single-child case: three tools that address children
 	// should not teach three spellings. They are folded into `children` by `validateParams`.
 	'collect_subagent': { children: string[], childThreadId: string | null, alias: string | null, timeoutSeconds: number },
+	// `wakeId` and `bySeconds` are the rule's identity and deadline; `mode` and `attach`
+	// decide when it fires and what crosses back.
+	'wake': { after: string[], mode: WakeMode, attach: WakeAttach, wakeId: string | null, bySeconds: number | null },
+	'list_wakes': {},
+	'cancel_wake': { wakeId: string },
 	// The escape. Same addressing as send_message, scoped to the caller's own children.
 	'cancel_subagent': { childThreadId: string | null, alias: string | null },
 }
@@ -338,6 +347,9 @@ export type BuiltinToolResultType = {
 	// One entry per handle asked for, in the same order. 'running' is not a terminal
 	// status: it means the timeout expired, or 0 was asked for.
 	'collect_subagent': { results: CollectedSubagent[] },
+	'wake': WakeRuleView,
+	'list_wakes': { wakes: WakeRuleView[] },
+	'cancel_wake': { wakeId: string, cancelled: true },
 	'cancel_subagent': { childThreadId: string, status: SubagentStatus },
 }
 

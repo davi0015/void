@@ -17,6 +17,7 @@ import type { CollectedSubagent } from '../../../../common/toolsServiceTypes.js'
 import { approvalIsWorkspaceScoped, approvalTypeOfBuiltinToolName, BuiltinToolCallParams, BuiltinToolName, effectiveAutoApproveMode, LintErrorItem, ToolCallParams, ToolName } from '../../../../common/toolsServiceTypes.js';
 import { Edit } from '../../../../common/editCodeServiceTypes.js';
 import type { SubagentOutcome } from '../../../../common/childThreadLinkage.js';
+import type { WakeRuleView } from '../../../../common/wakeRules.js';
 import { builtinToolNames, isABuiltinToolName, MAX_FILE_CHARS_PAGE, DEFAULT_TERMINAL_TIMEOUT_SECONDS, MAX_TERMINAL_TIMEOUT_SECONDS } from '../../../../common/prompt/prompts.js';
 import { CopyButton, EditToolAcceptRejectButtonsHTML, useEditToolStreamState } from '../markdown/ApplyBlockHoverButtons.js';
 import { ToolApprovalTypeSwitch } from '../void-settings-tsx/Settings.js';
@@ -619,6 +620,20 @@ const toolNameToDesc = (toolName: BuiltinToolName, _toolParams: BuiltinToolCallP
 				desc1: `"${toolParams.alias}"`,
 				desc1Info: task.length > 120 ? `${task.slice(0, 120)}…` : task,
 			}
+		},
+		'wake': () => {
+			const toolParams = _toolParams as BuiltinToolCallParams['wake']
+			const after = (toolParams.after ?? []) as string[]
+			const deadline = toolParams.bySeconds ? `deadline ${toolParams.bySeconds}s` : ''
+			return {
+				desc1: after.join(', '),
+				desc1Info: [toolParams.mode, deadline].filter(Boolean).join(', '),
+			}
+		},
+		'list_wakes': () => ({ desc1: '' }),
+		'cancel_wake': () => {
+			const toolParams = _toolParams as BuiltinToolCallParams['cancel_wake']
+			return { desc1: toolParams.wakeId ?? '' }
 		},
 	}
 
@@ -2234,6 +2249,18 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 								<span className='text-void-fg-4'>
 									{child.running ? 'running' : (child.resultStatus ?? 'not run')}
 								</span>
+								{/* What it is doing right now is the row's point while it runs: "running"
+								    alone cannot be acted on. */}
+								{child.current && (
+									<span className='text-void-fg-4 truncate'>
+										{child.current.phase === 'tool'
+											? `${child.current.tool ?? 'a tool'}${child.current.detail ? `: ${child.current.detail}` : ''}`
+											: child.current.phase === 'model' ? 'waiting on the model'
+												: child.current.phase === 'approval' ? 'waiting for permission'
+													: 'parked on a background tool'}
+										{' '}({Math.round(child.current.elapsedMs / 1000)}s)
+									</span>
+								)}
 								<span className='text-void-fg-4 truncate'>{child.task.replace(/\s+/g, ' ').slice(0, 90)}</span>
 							</div>
 						))}
@@ -2242,6 +2269,76 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 			}
 
 			return <ToolHeaderWrapper {...componentParams} />
+		},
+	},
+	'wake': {
+		resultWrapper: ({ toolMessage }) => {
+			const accessor = useAccessor()
+			const { desc1, desc1Info } = toolNameToDesc(toolMessage.name, toolMessage.params, accessor)
+			const title = getTitle(toolMessage)
+			const icon = null
+			if (toolMessage.type === 'tool_request' || toolMessage.type === 'running_now') {
+				return <ToolHeaderWrapper title={title} desc1={desc1} desc1Info={desc1Info} icon={icon} />
+			}
+			const isError = toolMessage.type === 'tool_error'
+			const isRejected = toolMessage.type === 'rejected'
+			const componentParams: ToolHeaderParams = { title, desc1, desc1Info, isError, icon, isRejected }
+			if (toolMessage.type === 'success') {
+				const rule = toolMessage.result as WakeRuleView
+				// A wake is a promise about the future, so the row states the condition it
+				// waits on and whether it can still fire, not what it has already done.
+				const watching = rule.watching.map(c => `${c.alias || c.childThreadId} (${c.status})`).join(', ')
+				componentParams.desc2 = rule.mode === 'all' ? `when all of ${watching} settle` : rule.mode === 'any' ? `when any of ${watching} settle` : `when the first of ${watching} settles`
+			}
+			return <ToolHeaderWrapper {...componentParams} />
+		},
+	},
+	'list_wakes': {
+		resultWrapper: ({ toolMessage }) => {
+			const accessor = useAccessor()
+			const { desc1, desc1Info } = toolNameToDesc(toolMessage.name, toolMessage.params, accessor)
+			const title = getTitle(toolMessage)
+			const icon = null
+			if (toolMessage.type === 'tool_request' || toolMessage.type === 'running_now') {
+				return <ToolHeaderWrapper title={title} desc1={desc1} desc1Info={desc1Info} icon={icon} />
+			}
+			const isError = toolMessage.type === 'tool_error'
+			const isRejected = toolMessage.type === 'rejected'
+			const componentParams: ToolHeaderParams = { title, desc1, desc1Info, isError, icon, isRejected }
+			if (toolMessage.type === 'success') {
+				const { wakes } = toolMessage.result as { wakes: WakeRuleView[] }
+				componentParams.desc2 = wakes.length === 0 ? 'none armed' : `${wakes.length} armed`
+				if (wakes.length > 0) {
+					componentParams.bottomChildren = <BottomChildren title='Wake rules'>
+						<div className='flex flex-col gap-0.5 text-xs'>
+							{wakes.map(rule => (
+								<div key={rule.wakeId} className='flex items-baseline gap-2'>
+									<span className='font-medium'>{rule.wakeId}</span>
+									<span className='text-void-fg-4'>{rule.mode}</span>
+									<span className='text-void-fg-4 truncate'>
+										{rule.watching.map(c => `${c.alias || c.childThreadId} (${c.status})`).join(', ')}
+									</span>
+								</div>
+							))}
+						</div>
+					</BottomChildren>
+				}
+			}
+			return <ToolHeaderWrapper {...componentParams} />
+		},
+	},
+	'cancel_wake': {
+		resultWrapper: ({ toolMessage }) => {
+			const accessor = useAccessor()
+			const { desc1, desc1Info } = toolNameToDesc(toolMessage.name, toolMessage.params, accessor)
+			const title = getTitle(toolMessage)
+			const icon = null
+			if (toolMessage.type === 'tool_request' || toolMessage.type === 'running_now') {
+				return <ToolHeaderWrapper title={title} desc1={desc1} desc1Info={desc1Info} icon={icon} />
+			}
+			const isError = toolMessage.type === 'tool_error'
+			const isRejected = toolMessage.type === 'rejected'
+			return <ToolHeaderWrapper title={title} desc1={desc1} desc1Info={desc1Info} isError={isError} icon={icon} isRejected={isRejected} />
 		},
 	},
 };

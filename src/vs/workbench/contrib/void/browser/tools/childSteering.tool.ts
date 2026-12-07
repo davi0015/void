@@ -73,7 +73,12 @@ The message is the child's next instruction, and its whole input for this turn: 
 			alias: alias ?? undefined,
 			message,
 		})
-		return { result, interruptTool: () => delegation.interruptSubagent(resolved) }
+		// Stopping the parent's turn stops the WAIT, never the child (§M3, §2). The child
+		// keeps running and records its own outcome on its thread, so a later
+		// `collect_subagent` returns the report; `cancel_subagent` is the deliberate act that
+		// stops work. Aborting the child here, as this used to, made a user interrupt during a
+		// follow-up kill a step of the plan it was interrupting.
+		return { result, interruptTool: () => { } }
 	},
 
 	stringOfResult: ({ alias, childThreadId }, result) => {

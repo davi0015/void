@@ -46,6 +46,7 @@ import { IUserDataProfileService } from '../../../services/userDataProfile/commo
 import { isThreadImageUri, threadImageDir, threadImageUri } from '../common/threadImagePaths.js';
 import { deepCloneWithUris } from '../common/deepCloneWithUris.js';
 import { ChildThreadSeed, ChildThreadSummary, childCurrentStepOf, childThreadSeedOf, reportedSummaryOf, SubagentOutcome, SubagentStatus, isChildThread, withSubagentPreamble } from '../common/childThreadLinkage.js';
+import { AddWakeRuleRequest, MAX_WAKE_CHILDREN, MAX_WAKE_RULES, nextWakeIdOf, WakeMessageEntry, wakeMessageOf, WakeRule, wakeRuleFired, WakeRuleView, wakesVolatileBlockOf, WAKE_BATCH_MS, WAKE_BUDGET } from '../common/wakeRules.js';
 import { IDelegationService, CancelSubagentRequest, CollectSubagentsRequest, ContinueSubagentRequest, RunSubagentRequest, StartedSubagent } from '../common/delegationService.js';
 import { IEnvironmentService } from '../../../../platform/environment/common/environment.js';
 import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
@@ -800,6 +801,15 @@ export interface IChatThreadService {
 	/** Stop one child, keeping its files. Throws when it is not running. */
 	cancelSubagent(request: CancelSubagentRequest): { childThreadId: string, status: SubagentStatus }
 
+	/** Arm a wake rule; it starts a turn by itself when the watched children settle. */
+	addWakeRule(request: AddWakeRuleRequest): WakeRuleView
+
+	/** The rules armed on a thread, with the children's current statuses. */
+	listWakeRules(parentThreadId: string): WakeRuleView[]
+
+	/** Disarm a rule. Stops the turn it would have started, never the children. */
+	cancelWakeRule(parentThreadId: string, wakeId: string): { wakeId: string, cancelled: true }
+
 	// call to edit a message
 	editUserMessageAndStreamResponse({ userMessage, messageIdx, threadId }: { userMessage: string, messageIdx: number, threadId: string }): Promise<void>;
 
@@ -871,6 +881,14 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	// because it is about a run: a reload has no runs to measure, and the first state a
 	// reloaded thread reaches re-arms it.
 	private readonly _stepStartedAtOfThreadId = new Map<string, number>();
+
+	// Armed wake rules, per thread. In memory on purpose: a rule watches a run, and a run
+	// ends with the window (`_runningChildIds` carries the same reasoning). The budget is per
+	// thread so one fan-out cannot starve another's.
+	private readonly _wakeRulesOfThreadId = new Map<string, WakeRule[]>()
+	private readonly _wakeBudgetSpentOfThreadId = new Map<string, number>()
+	private readonly _pendingWakeFlushOfThreadId = new Map<string, ReturnType<typeof setTimeout>>()
+	private readonly _wakeDeadlineTimers = new Map<string, ReturnType<typeof setTimeout>>()
 	private readonly _onDidChangeQueuedMessage = new Emitter<{ threadId: string }>();
 	readonly onDidChangeQueuedMessage: Event<{ threadId: string }> = this._onDidChangeQueuedMessage.event;
 	getQueuedMessages(threadId: string): QueuedMessage[] {
@@ -3892,7 +3910,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// Settled, out of time, or zero budget - every one of those is an
 				// answer, and `running` in the result says which happened.
 				if (collected.every(c => c.status !== 'running') || request.timeoutSeconds <= 0 || Date.now() >= deadline) {
-					return this._markCollected(collected)
+					return this._markCollected(request.parentThreadId, collected)
 				}
 				await new Promise(resolve => setTimeout(resolve, 100))
 			}
@@ -3902,9 +3920,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	/** Records that these reports reached the caller, which is all the volatile line needs. */
-	private _markCollected(results: CollectedSubagent[]): CollectedSubagent[] {
+	private _markCollected(parentThreadId: string, results: CollectedSubagent[]): CollectedSubagent[] {
 		for (const r of results) {
-			if (r.status !== 'running') this._collectedChildIds.add(r.childThreadId)
+			if (r.status === 'running') continue
+			this._collectedChildIds.add(r.childThreadId)
+			// A report already in the manager's hand cannot be news later, so a rule
+			// watching this child has nothing left to wait for.
+			this._expireWakesForChild(parentThreadId, r.childThreadId)
 		}
 		return results
 	}
@@ -3919,8 +3941,191 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// rather than `rejected`: one is the manager's decision, the other is a stop nobody
 		// asked for and is worth reading.
 		this._cancelledChildIds.add(child.id)
+		// A cancelled child is not going to settle, so it leaves the rules that watched it.
+		this._expireWakesForChild(request.parentThreadId, child.id)
 		this.interruptSubagent(child.id)
 		return { childThreadId: child.id, status: 'cancelled' }
+	}
+
+	addWakeRule(request: AddWakeRuleRequest): WakeRuleView {
+		const parent = this.state.allThreads[request.parentThreadId]
+		if (!parent) throw new Error('Cannot arm a wake rule: this thread is not loaded.')
+		const rules = this._wakeRulesOfThreadId.get(parent.id) ?? []
+		if (rules.length >= MAX_WAKE_RULES) {
+			throw new Error(`This thread already has ${MAX_WAKE_RULES} wake rules armed (${rules.map(rule => rule.wakeId).join(', ')}). Cancel one with cancel_wake before arming another.`)
+		}
+		const watching = [...new Set(request.watching)]
+		if (watching.length === 0) throw new Error('wake needs at least one child to watch.')
+		if (watching.length > MAX_WAKE_CHILDREN) throw new Error(`wake watches at most ${MAX_WAKE_CHILDREN} children; ${watching.length} were given.`)
+		// Resolved now rather than at fire time: a rule that watches an id the thread cannot
+		// see is a promise the harness cannot keep. Asked twice for the reason collect gives:
+		// `_childOf` prefers the id and does not fall back to the alias, so a handle that is an
+		// alias would otherwise be refused as an unknown id.
+		const children = watching.map(handle => {
+			const byId = this._childrenOf(parent.id).find(child => child.id === handle)
+			return byId ?? this._childOf(parent.id, { alias: handle })
+		})
+		const wakeId = (request.wakeId ?? nextWakeIdOf(rules)).trim()
+		if (rules.some(rule => rule.wakeId === wakeId)) {
+			throw new Error(`wake_id "${wakeId}" is already armed on this thread. Cancel it first, or pick another name.`)
+		}
+		const now = Date.now()
+		const rule: WakeRule = {
+			wakeId,
+			watching: children.map(child => child.id),
+			mode: request.mode,
+			attach: request.attach,
+			armedAt: now,
+			deadlineAt: request.bySeconds !== null && request.bySeconds > 0 ? now + request.bySeconds * 1000 : null,
+		}
+		this._wakeRulesOfThreadId.set(parent.id, [...rules, rule])
+		if (rule.deadlineAt !== null) {
+			const key = `${parent.id}:${wakeId}`
+			this._wakeDeadlineTimers.set(key, setTimeout(() => this._noteWakeEvent(parent.id), Math.max(0, rule.deadlineAt - now)))
+		}
+		return this._wakeViewOf(parent.id, rule)
+	}
+
+	listWakeRules(parentThreadId: string): WakeRuleView[] {
+		return (this._wakeRulesOfThreadId.get(parentThreadId) ?? []).map(rule => this._wakeViewOf(parentThreadId, rule))
+	}
+
+	cancelWakeRule(parentThreadId: string, wakeId: string): { wakeId: string, cancelled: true } {
+		const rules = this._wakeRulesOfThreadId.get(parentThreadId) ?? []
+		if (!rules.some(rule => rule.wakeId === wakeId)) {
+			const armed = rules.length > 0 ? ` Armed: ${rules.map(rule => rule.wakeId).join(', ')}.` : ' No rules are armed on this thread.'
+			throw new Error(`No wake rule named "${wakeId}" is armed.${armed}`)
+		}
+		this._removeWakeRule(parentThreadId, wakeId)
+		return { wakeId, cancelled: true }
+	}
+
+	/** A rule as the model and the UI read it: ids resolved to names and live statuses. */
+	private _wakeViewOf(parentThreadId: string, rule: WakeRule): WakeRuleView {
+		return {
+			wakeId: rule.wakeId,
+			mode: rule.mode,
+			attach: rule.attach,
+			armedAt: rule.armedAt,
+			deadlineAt: rule.deadlineAt,
+			watching: rule.watching.map(id => {
+				const thread = this.state.allThreads[id]
+				return {
+					alias: thread?.alias ?? '',
+					childThreadId: id,
+					status: thread ? this._statusOfChild(thread) : 'interrupted',
+					summary: this._collectedOf(id).summary,
+				}
+			}),
+		}
+	}
+
+	private _removeWakeRule(parentThreadId: string, wakeId: string): void {
+		const rules = this._wakeRulesOfThreadId.get(parentThreadId) ?? []
+		const next = rules.filter(rule => rule.wakeId !== wakeId)
+		if (next.length === 0) this._wakeRulesOfThreadId.delete(parentThreadId)
+		else this._wakeRulesOfThreadId.set(parentThreadId, next)
+		const key = `${parentThreadId}:${wakeId}`
+		const timer = this._wakeDeadlineTimers.get(key)
+		if (timer !== undefined) {
+			clearTimeout(timer)
+			this._wakeDeadlineTimers.delete(key)
+		}
+	}
+
+	/** A child that can no longer settle leaves the rules that watched it. */
+	private _expireWakesForChild(parentThreadId: string | undefined, childThreadId: string): void {
+		if (!parentThreadId) return
+		const rules = this._wakeRulesOfThreadId.get(parentThreadId)
+		if (!rules) return
+		const kept: WakeRule[] = []
+		for (const rule of rules) {
+			if (!rule.watching.includes(childThreadId)) {
+				kept.push(rule)
+				continue
+			}
+			const remaining = rule.watching.filter(id => id !== childThreadId)
+			if (remaining.length === 0) {
+				this._removeWakeRule(parentThreadId, rule.wakeId)
+				continue
+			}
+			kept.push({ ...rule, watching: remaining })
+		}
+		if (kept.length > 0) this._wakeRulesOfThreadId.set(parentThreadId, kept)
+	}
+
+	/**
+	 * One settling event, batched.
+	 *
+	 * The window is what makes two children finishing seconds apart one decision point rather
+	 * than two turns, and it is why a deadline and a settle that coincide are named together.
+	 */
+	private _noteWakeEvent(parentThreadId: string | undefined): void {
+		if (!parentThreadId) return
+		const rules = this._wakeRulesOfThreadId.get(parentThreadId)
+		if (!rules || rules.length === 0) return
+		if (this._pendingWakeFlushOfThreadId.has(parentThreadId)) return
+		this._pendingWakeFlushOfThreadId.set(parentThreadId, setTimeout(() => {
+			this._pendingWakeFlushOfThreadId.delete(parentThreadId)
+			this._flushWakes(parentThreadId)
+		}, WAKE_BATCH_MS))
+	}
+
+	private _flushWakes(parentThreadId: string): void {
+		const rules = this._wakeRulesOfThreadId.get(parentThreadId)
+		if (!rules || rules.length === 0) return
+		const now = Date.now()
+		const entries: WakeMessageEntry[] = []
+		for (const rule of [...rules]) {
+			const view = this._wakeViewOf(parentThreadId, rule)
+			const fired = wakeRuleFired(rule, view.watching, now)
+			if (!fired.fired) continue
+			this._removeWakeRule(parentThreadId, rule.wakeId)
+			entries.push({ wakeId: rule.wakeId, mode: rule.mode, attach: rule.attach, deadline: fired.deadline, children: view.watching })
+		}
+		if (entries.length === 0) return
+
+		const spent = this._wakeBudgetSpentOfThreadId.get(parentThreadId) ?? 0
+		if (spent >= WAKE_BUDGET) return
+
+		this._wakeBudgetSpentOfThreadId.set(parentThreadId, spent + 1)
+		// The bookkeeping a collect would have done, so the volatile line does not tell the
+		// manager to collect reports it has just been handed.
+		if (entries.some(entry => entry.attach === 'reports')) {
+			for (const entry of entries) {
+				for (const child of entry.children) {
+					if (child.status !== 'running') this._collectedChildIds.add(child.childThreadId)
+				}
+			}
+		}
+		this._deliverWake(parentThreadId, wakeMessageOf(entries))
+	}
+
+	/**
+	 * Start the wake turn, or queue it behind whatever is happening.
+	 *
+	 * Queuing is not a fallback: a wake that arrives mid-run must never be injected into it,
+	 * and the queue already drains one message per idle end — exactly the delivery order the
+	 * contract asks for.
+	 */
+	private _deliverWake(threadId: string, text: string): void {
+		const running = this.streamState[threadId]?.isRunning
+		if (running !== undefined && running !== 'idle') {
+			this.queueUserMessage(threadId, { userMessage: text, chatSelections: [], pendingImageBytes: new Map() })
+			return
+		}
+		this.addUserMessageAndStreamResponse({ userMessage: text, threadId }).catch(error => {
+			console.error('[wake] the wake turn could not start:', error)
+		})
+	}
+
+	private _wakesVolatileOf(threadId: string): string | null {
+		const spent = (this._wakeBudgetSpentOfThreadId.get(threadId) ?? 0) >= WAKE_BUDGET
+		return wakesVolatileBlockOf(this._wakeForVolatileOf(threadId), Date.now(), spent)
+	}
+
+	private _wakeForVolatileOf(threadId: string): WakeRuleView[] {
+		return (this._wakeRulesOfThreadId.get(threadId) ?? []).map(rule => this._wakeViewOf(threadId, rule))
 	}
 
 	/**
@@ -4301,6 +4506,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Roll the spend up before reporting it, so the parent's ring includes the child
 		// that just finished rather than the one before it.
 		this._rollUpChildUsage(thread?.parentThreadId, childThreadId)
+		// A settled child is what a wake rule watches for. The event is batched by the
+		// coordinator, so this costs nothing when no rule is armed.
+		this._noteWakeEvent(thread?.parentThreadId)
 		return {
 			status,
 			summary,
@@ -5324,6 +5532,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			prevDirectorySnapshot: thread.directorySnapshot,
 			threadId,
 			children: this._childrenForVolatile(threadId),
+			wakes: this._wakesVolatileOf(threadId),
 		})
 		if (directorySnapshot) {
 			const updatedThread: ThreadType = { ...thread, directorySnapshot }
@@ -7408,6 +7617,18 @@ class DelegationService implements IDelegationService {
 
 	interruptSubagent(childThreadId: string): void {
 		this._chatThreadService.interruptSubagent(childThreadId)
+	}
+
+	addWakeRule(request: AddWakeRuleRequest): WakeRuleView {
+		return this._chatThreadService.addWakeRule(request)
+	}
+
+	listWakeRules(parentThreadId: string): WakeRuleView[] {
+		return this._chatThreadService.listWakeRules(parentThreadId)
+	}
+
+	cancelWakeRule(parentThreadId: string, wakeId: string): { wakeId: string, cancelled: true } {
+		return this._chatThreadService.cancelWakeRule(parentThreadId, wakeId)
 	}
 }
 
