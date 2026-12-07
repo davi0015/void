@@ -165,6 +165,10 @@ Reuse it. Do not rebuild launch plumbing per test.
 
 ## Conventions
 
+- **Do not ask whether to do work that was asked for.** Implement it, then report what shipped and
+  what is left. The only question worth asking is about the feature itself — a case the requirement
+  leaves undefined, or two readings that lead to different designs — and it comes with a recommended
+  default, never as a permission request.
 - Branches: `<type>/<kebab-description>`, with types `feature/`, `fix/`, `chore/`. There is no
   `docs/` prefix; documentation changes go on `chore/`. Squash-merge is used, so branch SHAs do not
   survive into `main`.
