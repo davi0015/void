@@ -422,6 +422,39 @@ describe('subagent delegation', () => {
 		})
 	})
 
+	// The schema is not enough on its own. A model can emit a tool name it was told about -
+	// the system prompt used to name every delegation tool in every mode, and an XML-mode
+	// model has no schema at all - so the gate has to exist where the call runs.
+	test('agent mode cannot spawn a subagent, whoever asks for it', async (t) => {
+		await h.withScenario('subagent/mode-gate', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE })
+
+			const out = await s.page.evaluate(async ({ threadId }) => {
+				const svc = globalThis.__voidChatThreadService
+				// The scenario put the parent in orchestrator mode; move it to agent, which is
+				// the mode the delegation tools are deliberately absent from.
+				svc._settingsService.state.globalSettings.chatMode = 'agent'
+				svc._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' })
+				await svc._runToolCall(threadId, 'run_subagent', 'call-mode-spawn', undefined, {
+					preapproved: false,
+					unvalidatedToolParams: { alias: 'sneaky', task: 'TASK-SNEAK' },
+				})
+				const row = svc.state.allThreads[threadId].messages.find(m => m.role === 'tool' && m.id === 'call-mode-spawn')
+				return {
+					type: row?.type ?? null,
+					content: row?.content ?? '',
+					children: Object.values(svc.state.allThreads).filter(x => x.parentThreadId === threadId).length,
+				}
+			}, { threadId: parent.id })
+
+			t.diagnostic(`agent mode spawn: ${JSON.stringify(out)}`)
+			assert.equal(out.type, 'tool_error', `a spawn was accepted in agent mode: ${JSON.stringify(out)}`)
+			assert.match(out.content, /not available in agent mode/, 'the refusal does not name the mode')
+			assert.equal(out.children, 0, 'the refused call created a child anyway')
+		})
+	})
+
 	test('a child cannot spawn a child', async (t) => {
 		await h.withScenario('subagent/depth', async (s) => {
 			const parent = await scenario(s.page)

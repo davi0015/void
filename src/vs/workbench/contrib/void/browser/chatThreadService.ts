@@ -22,7 +22,7 @@ import { generateUuid } from '../../../../base/common/uuid.js';
 import { FeatureName, ModelSelection, ModelSelectionOptions } from '../common/voidSettingsTypes.js';
 import { IVoidSettingsService } from '../common/voidSettingsService.js';
 import { mergeRecordWrites } from '../common/storageMerge.js';
-import { approvalIsWorkspaceScoped, approvalTypeOfBuiltinToolName, BuiltinToolCallParams, chatModeOfChildThread, CollectedSubagent, effectiveAutoApproveMode, normalizeThreadPermissionMode, ThreadPermissionMode, ToolCallParams, ToolName, ToolResult } from '../common/toolsServiceTypes.js';
+import { approvalIsWorkspaceScoped, approvalTypeOfBuiltinToolName, BuiltinToolCallParams, chatModeOfChildThread, CollectedSubagent, delegationToolNames, effectiveAutoApproveMode, isToolAvailableInChatMode, normalizeThreadPermissionMode, ThreadPermissionMode, ToolCallParams, ToolName, ToolResult } from '../common/toolsServiceTypes.js';
 import { IToolsService } from './toolsService.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
@@ -3612,6 +3612,30 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Reject here means: no approval prompt, immediate `tool_error` row in the UI,
 		// and a structured message back to the LLM listing the names it should use.
 		// The LLM sees this as a normal tool error on its next turn and self-corrects.
+		// A mode's tool set is its schema, and the schema is what a compliant provider is
+		// offered - but a model can still emit a name it read somewhere: the system prompt used
+		// to name every delegation tool in every mode, and a model on the XML path has no schema
+		// to stop it. Capability has to be enforced where the call runs, not only where it is
+		// advertised, or a tool that was only ever mentioned becomes a tool that works.
+		const { chatMode: globalChatMode } = this._settingsService.state.globalSettings
+		const callMode = this.state.allThreads[threadId]?.parentThreadId !== undefined
+			? chatModeOfChildThread(globalChatMode)
+			: globalChatMode
+		if (isBuiltInTool && !isToolAvailableInChatMode(toolName, callMode)) {
+			const availableForMode = builtinToolNames
+				.filter(n => isToolAvailableInChatMode(n, callMode))
+				.map(n => `\`${n}\``)
+				.join(', ')
+			// A child lacks the delegation tools because delegation is one level deep, and that is
+			// the reason worth telling it: switching modes would not help, doing the work in its
+			// own thread would.
+			const errorMessage = this.state.allThreads[threadId]?.parentThreadId !== undefined && delegationToolNames.has(toolName)
+				? 'A subagent cannot create subagents. This delegation is one level deep, so do the work in this thread instead of delegating it further.'
+				: `\`${toolName}\` is not available in ${callMode} mode, so it was not run. This thread's valid tool names are: ${availableForMode}. Continue without it, or tell the user what you need done so they can switch modes.`
+			this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: opts.preapproved ? opts.validatedParams : opts.unvalidatedToolParams, result: errorMessage, name: toolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+			return {}
+		}
+
 		const knownMcpToolNames = !isBuiltInTool ? (this._mcpService.getMCPTools()?.map(t => t.name) ?? []) : []
 		const isKnownMcpTool = !isBuiltInTool && knownMcpToolNames.includes(toolName)
 		if (!isBuiltInTool && !isKnownMcpTool) {
