@@ -14,9 +14,9 @@ import { TerminalLocation } from '../../../../platform/terminal/common/terminal.
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { ITerminalService, ITerminalInstance, ICreateTerminalOptions } from '../../../../workbench/contrib/terminal/browser/terminal.js';
-import { MAX_TERMINAL_CHARS, MAX_TERMINAL_TIMEOUT_SECONDS } from '../common/prompt/prompts.js';
+import { MAX_TERMINAL_CHARS } from '../common/prompt/prompts.js';
 import { TerminalCommandOutputTracker } from '../common/terminalOutput.js';
-import { TerminalResolveReason } from '../common/toolsServiceTypes.js';
+import { CommandLedgerEntry, MAX_COMMAND_LEDGER, TerminalResolveReason } from '../common/toolsServiceTypes.js';
 import { TERMINAL_AUTO_APPROVE_KEY } from '../common/storageKeys.js';
 import { timeout } from '../../../../base/common/async.js';
 import { mainWindow } from '../../../../base/browser/window.js';
@@ -48,6 +48,19 @@ function shellNameOf(executable: string | undefined): string {
 
 function hasInjectableShellIntegration(executable: string | undefined): boolean {
 	return injectableShells.includes(shellNameOf(executable))
+}
+
+/**
+ * Shells that implement bracketed paste (DECSET 2004).
+ *
+ * On these a newline inside the paste is inserted literally instead of being an Enter, so a
+ * multi-line paste cannot leave the shell at a continuation prompt with the rest of the text
+ * running there. cmd has no bracketed paste and would print the escape sequences, so it is
+ * not on the list and keeps the keystroke send.
+ */
+const bracketedPasteShells = ['bash', 'zsh', 'fish', 'pwsh', 'powershell']
+function supportsBracketedPaste(executable: string | undefined): boolean {
+	return bracketedPasteShells.includes(shellNameOf(executable))
 }
 
 let commandSentinelSequence = 0
@@ -105,7 +118,7 @@ export interface ITerminalToolService {
 		| { type: 'persistent', persistentTerminalId: string, timeoutSeconds: number, interruptFirst?: boolean }
 		| { type: 'temporary', cwd: string | null, terminalId: string, timeoutSeconds: number }
 		// | { type: 'apply', terminalId: string }
-	): Promise<{ interrupt: () => void; resPromise: Promise<{ result: string, resolveReason: TerminalResolveReason, elapsedMs: number }> }>;
+	): Promise<{ interrupt: () => void; resPromise: Promise<{ result: string, resolveReason: TerminalResolveReason, elapsedMs: number, silenceMs: number }> }>;
 
 	focusPersistentTerminal(terminalId: string): Promise<void>
 	persistentTerminalExists(terminalId: string): boolean
@@ -169,6 +182,11 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 	 * earlier one's history.
 	 */
 	private readonly _sentinelOfInstanceId = new Map<number, ISentinelState>()
+
+	// The commands this tool ran in each terminal, with the marker line each started at and
+	// how it ended. `last_n_commands` reads this on a shell with no command detection, where
+	// there is no capability history to slice and the tool used to refuse instead.
+	private readonly _commandLedgerOfInstanceId = new Map<number, CommandLedgerEntry[]>()
 
 	/**
 	 * Terminals we are inside `sendText` for. Our own write raises the same input
@@ -525,8 +543,29 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 		// CommandDetection markers (more reliable than the raw scrollback, which
 		// may be truncated for long-running terminals).
 		if (lastNCommands !== null && lastNCommands !== undefined && lastNCommands > 0) {
+			// A shell with no command detection has no capability history to slice. The tool's own
+			// ledger still knows the commands it ran and the marker line each started at, so the
+			// argument works there instead of refusing — the alternative was "no commands have been
+			// detected" on cmd, wsl and every custom profile, which is the set of shells the marker
+			// path exists for.
 			if (allCommands.length === 0) {
-				throw new Error(`Read Terminal: last_n_commands was ${lastNCommands}, but no commands have been detected in this terminal. Shell integration may not be available.`)
+				const ledger = this._commandLedgerOfInstanceId.get(terminal.instanceId) ?? []
+				if (ledger.length > 0 && terminalId !== undefined) {
+					const selected = ledger.slice(Math.max(0, ledger.length - lastNCommands))
+					const raw = await this.readTerminalFromLine(terminalId, selected[0].startLine)
+					let output = removeAnsiEscapeCodes(raw).replace(/\n+$/, '')
+					if (output.length > MAX_TERMINAL_CHARS) {
+						const half = MAX_TERMINAL_CHARS / 2
+						output = output.slice(0, half) + '\n...\n' + output.slice(output.length - half)
+					}
+					const commands = selected.map(entry => ({
+						command: entry.command,
+						exitCode: entry.exitCode,
+						duration: entry.endedAt !== null ? entry.endedAt - entry.startedAt : 0,
+					}))
+					return { output, status, commands }
+				}
+				throw new Error(`Read Terminal: last_n_commands was ${lastNCommands}, and this terminal has no detected or recorded commands. Commands this tool did not run cannot be seen on a shell without shell integration; omit last_n_commands to read the whole scrollback.`)
 			}
 			const start = Math.max(0, allCommands.length - lastNCommands)
 			const selectedCommands = allCommands.slice(start)
@@ -571,6 +610,20 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 		return { output, status, commands }
 	}
 
+	private _recordCommandSent(instanceId: number, command: string, startedAt: number, startLine: number): void {
+		const ledger = this._commandLedgerOfInstanceId.get(instanceId) ?? []
+		ledger.push({ command, startedAt, endedAt: null, exitCode: null, startLine })
+		if (ledger.length > MAX_COMMAND_LEDGER) ledger.splice(0, ledger.length - MAX_COMMAND_LEDGER)
+		this._commandLedgerOfInstanceId.set(instanceId, ledger)
+	}
+
+	private _recordCommandOutcome(instanceId: number, startedAt: number, reason: TerminalResolveReason): void {
+		const entry = this._commandLedgerOfInstanceId.get(instanceId)?.find(e => e.startedAt === startedAt)
+		if (!entry) return
+		entry.endedAt = Date.now()
+		entry.exitCode = reason.type === 'done' ? reason.exitCode : null
+	}
+
 	private _sentinelState(terminal: ITerminalInstance): ISentinelState {
 		let state = this._sentinelOfInstanceId.get(terminal.instanceId)
 		if (!state) {
@@ -580,13 +633,13 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 		return state
 	}
 
-	private async _waitForCommandDetectionCapability(terminal: ITerminalInstance) {
+	private async _waitForCommandDetectionCapability(terminal: ITerminalInstance, budgetMs: number) {
 		const cmdCap = terminal.capabilities.get(TerminalCapability.CommandDetection);
 		if (cmdCap) return cmdCap
 
 		const disposables: IDisposable[] = []
 
-		const waitTimeout = timeout(10_000)
+		const waitTimeout = timeout(Math.max(0, budgetMs))
 		const waitForCapability = new Promise<ITerminalCapabilityImplMap[TerminalCapability.CommandDetection]>((res) => {
 			disposables.push(
 				terminal.capabilities.onDidAddCapability((e) => {
@@ -708,7 +761,11 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 				let executable = terminal.shellLaunchConfig?.executable
 				let cmdCap = terminal.capabilities.get(TerminalCapability.CommandDetection)
 				if (!cmdCap && (hasInjectableShellIntegration(executable) || executable === undefined)) {
-					cmdCap = await this._waitForCommandDetectionCapability(terminal)
+					// Setup may not eat the budget. A shell whose integration attaches late used to
+					// cost ten seconds before the command was even sent, so a two-second call could
+					// take twelve. When the budget is spent the call proceeds without detection and
+					// falls back to the exit-code marker.
+					cmdCap = await this._waitForCommandDetectionCapability(terminal, Math.min(10_000, timeoutSeconds * 1000))
 					// The wait is also what lets the profile resolve, so this is the
 					// first point the real shell name can be known.
 					executable = terminal.shellLaunchConfig?.executable
@@ -903,7 +960,14 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 					// the completion signal. The done marker (`payload`) is for
 					// command detection, where each line finishes separately and
 					// the marker line can only run after the last one.
-					await terminal.sendText(sentinel?.command ?? payload, true)
+					// A multi-line command sent as keystrokes is several Enters, and an unbalanced quote
+					// leaves the shell at a continuation prompt with the rest of the paste running
+					// there. Bracketed paste makes the shell insert the text literally and submit it as
+					// one buffer, which is what a terminal emulator does for a paste. Persistent
+					// terminals only: a temporary one is disposable and a wedge there costs nothing.
+					const pasted = isPersistent && supportsBracketedPaste(executable) && /[\r\n]/.test(command)
+					const textToSend = pasted ? `\u001b[200~${command}\u001b[201~` : (sentinel?.command ?? payload)
+					await terminal.sendText(textToSend, true)
 				} finally {
 					this._writingOfInstanceId.delete(terminal.instanceId)
 				}
@@ -912,45 +976,25 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 				// creation and the shell-integration wait are setup, and the model reading a
 				// "still running" line needs the time its command has actually had.
 				const commandStartedAt = Date.now()
+				this._recordCommandSent(terminal.instanceId, command, commandStartedAt, startMarker?.line ?? 0)
+				let lastOutputAt = Date.now()
 
-				const waitUntilInterrupt =
-					// Inactivity-based timeout for both persistent and temporary terminals.
-					// When a command finishes it produces output (resetting the timer), then
-					// onCommandFinished fires and returns structured output before the
-					// inactivity timeout can fire. Persistent terminals also get a backstop
-					// timeout so long-running processes still return.
-					new Promise<void>(res => {
-						let inactivityTimeoutId: ReturnType<typeof setTimeout>;
-						let backstopTimeoutId: ReturnType<typeof setTimeout>;
-						const inactivityMs = timeoutSeconds * 1000;
-						// Fixed total-wait cap so healthy long commands run to
-						// completion synchronously by default. The silence
-						// window is the opt-in early return (small
-						// `timeout_seconds` backgrounds daemons fast).
-						const backstopMs = isPersistent ? MAX_TERMINAL_TIMEOUT_SECONDS * 1000 : Infinity;
-
-						const fire = (timeoutReason: 'inactivity' | 'backstop') => {
-							if (resolveReason) return
-							clearTimeout(inactivityTimeoutId);
-							clearTimeout(backstopTimeoutId);
-							resolveReason = { type: 'timeout', reason: timeoutReason };
-							res();
-						};
-						const resetInactivity = () => {
-							clearTimeout(inactivityTimeoutId);
-							inactivityTimeoutId = setTimeout(() => fire('inactivity'), inactivityMs);
-						};
-
-						const dTimeout = terminal.onData(() => { resetInactivity(); });
-						disposables.push(dTimeout, toDisposable(() => { clearTimeout(inactivityTimeoutId); clearTimeout(backstopTimeoutId); }));
-						resetInactivity();
-						if (isPersistent) {
-							backstopTimeoutId = setTimeout(() => fire('backstop'), backstopMs);
-						}
-					})
+				// One bound, measured from the send. `timeout_seconds` is the longest this call waits
+				// for its command - not a silence window: a chatty command used to run past a small
+				// timeout while a quiet one returned early, so the wait was not predictable from the
+				// number the model passed. Silence is a diagnosis now (`silenceMs`), not a clock.
+				const waitUntilDeadline = new Promise<void>(res => {
+					const silenceWatch = terminal.onData(() => { lastOutputAt = Date.now() })
+					const deadline = setTimeout(() => {
+						if (resolveReason) return
+						resolveReason = { type: 'timeout', reason: 'deadline' }
+						res()
+					}, Math.max(0, timeoutSeconds * 1000))
+					disposables.push(silenceWatch, toDisposable(() => clearTimeout(deadline)))
+				})
 
 				// wait for result
-				await Promise.any([waitUntilDone, waitUntilMarker, waitUntilInterrupt, waitUntilUserInterrupt, waitUntilShellExit])
+				await Promise.any([waitUntilDone, waitUntilMarker, waitUntilDeadline, waitUntilUserInterrupt, waitUntilShellExit])
 
 				// The user stopped the run while a persistent command is still
 				// going: leave it running and settle with the output so far.
@@ -966,21 +1010,16 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 							// buffer unavailable — report interruption without output
 						}
 					}
-					resolveReason = { type: 'timeout', reason: 'backstop' }
+					resolveReason = { type: 'timeout', reason: 'interrupted' }
 				}
 
 
 
 				// read result if timed out, since we didn't get it (could clean this code up but it's ok)
 				if (resolveReason?.type === 'timeout') {
-					// Grace period — onCommandFinished may fire just after the inactivity
-					// timeout. Listener is still alive (disposed after this block).
-					if (cmdCap) {
-						for (let i = 0; i < 10; i++) {
-							if (result) break
-							await timeout(100)
-						}
-					}
+					// No grace period: the deadline is the contract. This used to wait up to a
+					// second for an onCommandFinished arriving just after the inactivity timer,
+					// which made a 2 s bound take 3 - and the bound is the number the model chose.
 					if (!result) {
 						// The in-flight command's bytes so far; the buffer read is
 						// the fallback for a shell with no integration.
@@ -1018,7 +1057,9 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 				}
 
 				resultSettled = true
-				return { result, resolveReason, elapsedMs: Date.now() - commandStartedAt }
+				const elapsedMs = Date.now() - commandStartedAt
+				this._recordCommandOutcome(terminal.instanceId, commandStartedAt, resolveReason)
+				return { result, resolveReason, elapsedMs, silenceMs: Date.now() - lastOutputAt }
 			} finally {
 				// Always dispose temporary terminals, even if an error was thrown
 				if (!isPersistent) {

@@ -413,4 +413,104 @@ describe('terminal tooling', () => {
 			})
 		})
 	})
+
+	// `timeout_seconds` is a bound on the WAIT, measured from the send. The old contract had
+	// an inactivity window plus a 600 s backstop, so the same number meant different waits
+	// depending on how chatty the command was: this scenario is the chatty case that used to
+	// run to completion.
+	test('timeout_seconds bounds the wait, chatty or silent', async (t) => {
+		await h.withScenario('terminal-tools/deadline-' + Date.now(), async (s) => {
+			const page = s.page
+
+			const setup = await page.evaluate(async () => {
+				const tts = globalThis.__voidChatThreadService._terminalToolService
+				const id = await tts.createPersistentTerminal({ cwd: null })
+				// Revealed, so the terminal's xterm and command detection exist and each call does
+				// not pay the shell-integration wait: this measures the bound, not the setup.
+				await tts.focusPersistentTerminal(id)
+				await new Promise(r => setTimeout(r, 4000))
+				return { terminalId: id }
+			})
+
+			const run = (command, timeoutSeconds, interruptFirst = false) => page.evaluate(async ({ id, cmd, timeout, interrupt }) => {
+				const tts = globalThis.__voidChatThreadService._terminalToolService
+				const started = Date.now()
+				const { resPromise } = await tts.runCommand(cmd, { type: 'persistent', persistentTerminalId: id, timeoutSeconds: timeout, interruptFirst: interrupt })
+				const res = await resPromise
+				return { ms: Date.now() - started, reason: res.resolveReason, elapsedMs: res.elapsedMs, silenceMs: res.silenceMs, out: String(res.result).slice(-120) }
+			}, { id: setup.terminalId, cmd: command, timeout: timeoutSeconds, interrupt: interruptFirst })
+
+			// Warm-up: the first call after a reveal can still attach a capability late, and its
+			// cost must not be read as the command's bound.
+			const warm = await run('Write-Output warm', 20)
+			t.diagnostic(`warm: ${JSON.stringify(warm)}`)
+			assert.equal(warm.reason.type, 'done', `the warm-up did not complete (${JSON.stringify(warm.reason)})`)
+
+			const silent = await run('Start-Sleep -Seconds 8', 2)
+			t.diagnostic(`silent: ${JSON.stringify(silent)}`)
+			assert.equal(silent.reason.type, 'timeout', `a silent command finished instead of hitting the bound: ${JSON.stringify(silent.reason)}`)
+			assert.equal(silent.reason.reason, 'deadline', `the old reason survived: ${JSON.stringify(silent.reason)}`)
+			assert.ok(silent.ms < 3500, `a 2 s bound took ${silent.ms} ms`)
+			assert.ok(silent.silenceMs >= 1500, `silence was not measured (${silent.silenceMs} ms)`)
+
+			// The case the inactivity window got wrong: output every half second keeps the old
+			// timer alive, so it ran to completion. The bound is the bound.
+			// Ctrl-C first: the silent command above is still holding the shell, and text typed into it
+			// would never run - the scenario would then prove the same thing twice.
+			const chatty = await run('1..8 | ForEach-Object { Write-Output ("tick " + $_); Start-Sleep -Milliseconds 500 }', 2, true)
+			t.diagnostic(`chatty: ${JSON.stringify(chatty)}`)
+			assert.equal(chatty.reason.type, 'timeout', `a chatty command ran past the bound and ended as ${JSON.stringify(chatty.reason)}`)
+			assert.equal(chatty.reason.reason, 'deadline')
+			assert.ok(chatty.ms < 3500, `a 2 s bound on a chatty command took ${chatty.ms} ms`)
+			// The point of the case: output arrived inside the window, so the old inactivity timer
+			// would have kept resetting and let the command run to completion.
+			assert.ok(String(chatty.out).includes('tick'), `the chatty command produced no output in the window: ${JSON.stringify(chatty.out)}`)
+			assert.ok(chatty.silenceMs < 1500, `the output did not reach the silence measurement (${chatty.silenceMs} ms)`)
+		})
+	})
+
+	// A shell VS Code cannot inject integration into has no capability history, and
+	// `last_n_commands` used to refuse outright on it. The tool's own ledger answers instead.
+	test('last_n_commands reads the ledger on a shell without command detection', async (t) => {
+		await h.withScenario('terminal-tools/ledger-' + Date.now(), async (s) => {
+			const page = s.page
+
+			const setup = await page.evaluate(async () => {
+				const tts = globalThis.__voidChatThreadService._terminalToolService
+				const profileService = tts.terminalService._terminalProfileService
+				await profileService.profilesReady
+				const cmdProfile = profileService.availableProfiles.find(p => /^Command Prompt$/.test(p.profileName))
+				if (!cmdProfile) return { error: 'no Command Prompt profile in this build' }
+				const cmd = await tts.terminalService.createTerminal({ config: cmdProfile })
+				tts.persistentTerminalInstanceOfId['91'] = cmd
+				await new Promise(r => setTimeout(r, 4000))
+				return { ok: true }
+			})
+			t.diagnostic(`setup: ${JSON.stringify(setup)}`)
+			assert.ok(!setup.error, setup.error)
+
+			const run = (command) => page.evaluate(async (cmd) => {
+				const tts = globalThis.__voidChatThreadService._terminalToolService
+				const { resPromise } = await tts.runCommand(cmd, { type: 'persistent', persistentTerminalId: '91', timeoutSeconds: 20 })
+				const res = await resPromise
+				return { reason: res.resolveReason, out: String(res.result).slice(-80) }
+			}, command)
+
+			const first = await run('echo first-probe')
+			assert.equal(first.reason.type, 'done', `the first command did not complete: ${JSON.stringify(first)}`)
+			const second = await run('echo second-probe')
+			assert.equal(second.reason.type, 'done', `the second command did not complete: ${JSON.stringify(second)}`)
+
+			const read = await page.evaluate(async () => {
+				const tts = globalThis.__voidChatThreadService._terminalToolService
+				const res = await tts.readTerminalByHandle({ terminalId: '91' }, 2)
+				return { commands: res.commands, status: res.status, output: res.output.slice(-200) }
+			})
+			t.diagnostic(`ledger read: ${JSON.stringify(read)}`)
+			assert.equal(read.commands.length, 2, `the ledger returned ${read.commands.length} commands`)
+			assert.ok(read.commands.some(c => c.command.includes('first-probe')), 'the first command is missing from the ledger')
+			assert.ok(read.commands.every(c => c.exitCode === 0), 'the ledger lost an exit code')
+			assert.ok(read.output.includes('second-probe'), 'the output slice does not cover the requested commands')
+		})
+	})
 })

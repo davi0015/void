@@ -61,7 +61,7 @@ export const runCommandToolCore: ToolDefinitionCore<'run_command'> = {
 	},
 
 	stringOfResult: (params, result) => {
-		const { resolveReason, result: result_, } = result
+		const { resolveReason, result: result_, elapsedMs, silenceMs } = result
 		const { timeoutSeconds } = params
 		// success
 		if (resolveReason.type === 'done') {
@@ -69,10 +69,14 @@ export const runCommandToolCore: ToolDefinitionCore<'run_command'> = {
 		}
 		// normal command
 		if (resolveReason.type === 'timeout') {
-			if (resolveReason.reason === 'inactivity') {
-				return `${result_}\nCommand timed out after ${timeoutSeconds}s of no output. It may be waiting for input (e.g. a pager, y/n prompt). The terminal was killed. To try with more time, pass a larger \`timeout_seconds\` (up to ${MAX_TERMINAL_TIMEOUT_SECONDS}s), or open a persistent terminal and run the command there.`
-			}
-			return `${result_}\nCommand timed out after ${timeoutSeconds}s. The terminal was killed.`
+			const waited = `${Math.round(elapsedMs / 100) / 10}s`
+			const why = resolveReason.reason === 'interrupted'
+				? 'the run was stopped'
+				: `no output for the last ${Math.round(silenceMs / 1000)}s`
+			const hint = resolveReason.reason === 'interrupted'
+				? ''
+				: ' It may be waiting for input (e.g. a pager, y/n prompt), or it needs longer than the bound: pass a larger `timeout_seconds` (up to ' + MAX_TERMINAL_TIMEOUT_SECONDS + 's), or open a persistent terminal and run the command there.'
+			return `${result_}\nCommand did not finish within ${waited} (${why}; timeout_seconds: ${timeoutSeconds}s). The terminal was killed.${hint}`
 		}
 		throw new Error(`Unexpected internal error: Terminal command did not resolve with a valid reason.`)
 	},
