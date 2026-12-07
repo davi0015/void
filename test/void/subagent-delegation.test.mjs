@@ -894,6 +894,40 @@ describe('subagent delegation', () => {
 		})
 	})
 
+	test('collect accepts the same child addresses the other child tools take', async (t) => {
+		await h.withScenario('subagent/collect-addressing', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE })
+
+			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: ALIAS, task: CHILD_MARKER, toolId: 'call-addr-spawn' })
+			assert.equal(spawned.rowType, 'success', `the spawn failed: ${JSON.stringify(spawned)}`)
+
+			// Three spellings a model actually emits for one handle. `children` as a JSON
+			// array string is the one that broke: split on commas it produced `["alias"` and
+			// `"alias"]`, neither of which matches a child, and the error then read as though
+			// the alias were wrong rather than the encoding.
+			const collected = await s.page.evaluate(async ({ threadId, alias, id }) => {
+				const svc = globalThis.__voidChatThreadService
+				const out = {}
+				const cases = {
+					jsonArray: { children: JSON.stringify([alias]), timeout_seconds: 60 },
+					aliasParam: { alias, timeout_seconds: 60 },
+				}
+				for (const [label, params] of Object.entries(cases)) {
+					const rowId = `${id}-${label}`
+					await svc._runToolCall(threadId, 'collect_subagent', rowId, undefined, { preapproved: false, unvalidatedToolParams: params })
+					const row = svc.state.allThreads[threadId].messages.find(m => m.role === 'tool' && m.id === rowId)
+					out[label] = row?.type === 'success' ? (row.result?.results ?? []).map(r => r.status) : `error: ${row?.content ?? 'no row'}`
+				}
+				return out
+			}, { threadId: parent.id, alias: ALIAS, id: 'call-addr' })
+
+			t.diagnostic(`collected: ${JSON.stringify(collected)}`)
+			assert.deepEqual(collected.jsonArray, ['done'], `a JSON array of handles did not collect the child: ${JSON.stringify(collected.jsonArray)}`)
+			assert.deepEqual(collected.aliasParam, ['done'], `the single-child alias did not collect the child: ${JSON.stringify(collected.aliasParam)}`)
+		})
+	})
+
 	test('cancelling a child stops it and reports cancelled, not rejected', async (t) => {
 		await h.withScenario('subagent/cancel', async (s) => {
 			const parent = await scenario(s.page)

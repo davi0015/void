@@ -41,22 +41,23 @@ export const runPersistentCommandToolCore: ToolDefinitionCore<'run_persistent_co
 	},
 
 	stringOfResult: (params, result) => {
-		const { resolveReason, result: result_, } = result
+		const { resolveReason, result: result_, elapsedMs } = result
 		const { persistentTerminalId, timeoutSeconds } = params
 		// success
 		if (resolveReason.type === 'done') {
 			return `${result_}\n(exit code ${resolveReason.exitCode})`
 		}
-		// bg command
-		if (resolveReason.type === 'timeout') {
-			if (resolveReason.reason === 'inactivity') {
-				return `${result_}\nCommand timed out after ${timeoutSeconds}s of no output. It may be waiting for input (e.g. a pager, y/n prompt). The command keeps running in terminal ${persistentTerminalId} — check it later with read_terminal(terminal_id="${persistentTerminalId}"). Do NOT run sleep or any wait command to wait for it.`
-			}
-			// The backstop is a fixed total-wait cap (see terminalToolService),
-			// independent of the silence window.
-			return `${result_}\nCommand is still running after the maximum wait (${MAX_TERMINAL_TIMEOUT_SECONDS}s). The command keeps running in terminal ${persistentTerminalId} — check it later with read_terminal(terminal_id="${persistentTerminalId}"). Do NOT run sleep or any wait command to wait for it.`
+		// bg command. The elapsed time is measured, not assumed: reporting the configured
+		// timeout read as the wait that happened, and after a shell-integration or busy-
+		// terminal delay the two differ by seconds.
+		const waited = `${Math.round(elapsedMs / 100) / 10}s`
+		const stillRunning = `The command keeps running in terminal ${persistentTerminalId} — check it later with read_terminal(terminal_id="${persistentTerminalId}"). Do NOT run sleep or any wait command to wait for it.`
+		if (resolveReason.reason === 'inactivity') {
+			return `${result_}\nCommand is still running after ${waited} — no output for ${timeoutSeconds}s. It may be waiting for input (e.g. a pager, y/n prompt). ${stillRunning}`
 		}
-		throw new Error(`Unexpected internal error: Terminal command did not resolve with a valid reason.`)
+		// The backstop is a fixed total-wait cap (see terminalToolService),
+		// independent of the silence window.
+		return `${result_}\nCommand is still running after ${waited}, the longest a single wait is allowed to take (${MAX_TERMINAL_TIMEOUT_SECONDS}s). ${stillRunning}`
 	},
 
 	title: { done: 'Ran terminal', proposed: 'Run terminal', running: 'Running terminal' },

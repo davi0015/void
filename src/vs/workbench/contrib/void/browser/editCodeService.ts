@@ -1837,6 +1837,15 @@ class EditCodeService extends Disposable implements IEditCodeService {
 	private _instantlyApplyEdits(uri: URI, edits: Edit[]) {
 		if (edits.length === 0) throw new Error(`No edits were received!`)
 
+		// Every replacement is resolved before the single write at the end, so a throw here
+		// applied nothing. The failing block's own message says "the edit was not applied",
+		// which is true and, for a batch, misleading: a reader infers that the blocks it did
+		// not hear about landed. An orchestrator reported exactly that after a two-edit batch
+		// failed on one block. Say the batch outcome first, then the block's reason.
+		const batchFailure = edits.length === 1
+			? ''
+			: `None of the ${edits.length} edits were applied: a batch is all-or-nothing, so the file is unchanged. `
+
 		const model = this._modelService.getModel(uri)
 		if (!model) throw new Error(`Error applying edits: File does not exist.`)
 		const modelStr = model.getValue(EndOfLinePreference.LF)
@@ -1860,13 +1869,13 @@ class EditCodeService extends Disposable implements IEditCodeService {
 			const isDeletion = e.delete === true
 			const final = isDeletion ? '' : e.updated
 			if (!isDeletion && final.length === 0)
-				throw new Error(this._errContentOfInvalidStr('Empty replacement', e.original))
+				throw new Error(batchFailure + this._errContentOfInvalidStr('Empty replacement', e.original))
 
 			const idx = modelStr.indexOf(e.original)
 			if (idx !== -1) {
 				const lastIdx = modelStr.lastIndexOf(e.original)
 				if (lastIdx !== idx)
-					throw new Error(this._errContentOfInvalidStr('Not unique', e.original, modelStr))
+					throw new Error(batchFailure + this._errContentOfInvalidStr('Not unique', e.original, modelStr))
 				replacements.push({ origStart: idx, origEnd: idx + e.original.length - 1, final, orig: e.original })
 				continue
 			}
@@ -1874,7 +1883,7 @@ class EditCodeService extends Disposable implements IEditCodeService {
 			// fallback: match via line-level search (handles whitespace differences)
 			const res = findTextInCode(e.original, modelStr, false, { returnType: 'lines' })
 			if (typeof res === 'string')
-				throw new Error(this._errContentOfInvalidStr(res, e.original))
+				throw new Error(batchFailure + this._errContentOfInvalidStr(res, e.original))
 			let [startLine, endLine] = res
 			startLine -= 1 // 0-index
 			endLine -= 1
@@ -1890,7 +1899,7 @@ class EditCodeService extends Disposable implements IEditCodeService {
 		// ensure no overlap
 		for (let i = 1; i < replacements.length; i++) {
 			if (replacements[i].origStart <= replacements[i - 1].origEnd) {
-				throw new Error(this._errContentOfInvalidStr('Has overlap', replacements[i]?.orig))
+				throw new Error(batchFailure + this._errContentOfInvalidStr('Has overlap', replacements[i]?.orig))
 			}
 		}
 

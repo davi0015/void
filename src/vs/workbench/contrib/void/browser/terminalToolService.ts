@@ -105,7 +105,7 @@ export interface ITerminalToolService {
 		| { type: 'persistent', persistentTerminalId: string, timeoutSeconds: number, interruptFirst?: boolean }
 		| { type: 'temporary', cwd: string | null, terminalId: string, timeoutSeconds: number }
 		// | { type: 'apply', terminalId: string }
-	): Promise<{ interrupt: () => void; resPromise: Promise<{ result: string, resolveReason: TerminalResolveReason }> }>;
+	): Promise<{ interrupt: () => void; resPromise: Promise<{ result: string, resolveReason: TerminalResolveReason, elapsedMs: number }> }>;
 
 	focusPersistentTerminal(terminalId: string): Promise<void>
 	persistentTerminalExists(terminalId: string): boolean
@@ -908,6 +908,10 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 					this._writingOfInstanceId.delete(terminal.instanceId)
 				}
 				commandSent = true
+				// The clock starts when the command does, not when the call did: terminal
+				// creation and the shell-integration wait are setup, and the model reading a
+				// "still running" line needs the time its command has actually had.
+				const commandStartedAt = Date.now()
 
 				const waitUntilInterrupt =
 					// Inactivity-based timeout for both persistent and temporary terminals.
@@ -1014,7 +1018,7 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 				}
 
 				resultSettled = true
-				return { result, resolveReason }
+				return { result, resolveReason, elapsedMs: Date.now() - commandStartedAt }
 			} finally {
 				// Always dispose temporary terminals, even if an error was thrown
 				if (!isPersistent) {

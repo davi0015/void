@@ -4,7 +4,7 @@ import { ToolDefinitionCore, ToolCtx } from './toolTypes.js'
 import { validateEdits, stringifyLintErrors, getLintErrors } from './toolHelpers.js'
 
 const editsDescription = `\
-A JSON array of edit objects. Each edit object MUST have exactly these field names:
+The edits, as a JSON string that decodes to an array of edit objects (the transport sends every parameter as text, so the array itself cannot be sent — encode it). Each edit object MUST have exactly these field names:
   { "original": string, "updated": string, "delete"?: boolean }
 
 Field names are case-sensitive and must be exactly "original", "updated", and "delete". Do NOT use "replacement", "new", "new_content", "replacement_value", or any other variant — only "updated".
@@ -18,7 +18,7 @@ Wrong (will be rejected): [{"original": "let x = 6", "replacement": "let x = 6.5
 
 export const editFileToolCore: ToolDefinitionCore<'edit_file'> = {
 	name: 'edit_file',
-	description: `Edit the contents of a file. You must provide the file's URI as well as an "edits" array of edit objects (each with "original", "updated", and optional "delete"). IMPORTANT: When editing a file multiple times, combine ALL changes into a SINGLE edit_file call with multiple edit objects in the array. Do NOT call edit_file multiple times for the same file in one turn — each call modifies the file, making subsequent "original" matches stale.`,
+	description: `Edit the contents of a file. You must provide the file's URI as well as an "edits" value: a JSON string holding the array of edit objects (each with "original", "updated", and optional "delete"). Encode the array as text — the parameter is sent as a string. IMPORTANT: When editing a file multiple times, combine ALL changes into a SINGLE edit_file call with multiple edit objects in the array. Do NOT call edit_file multiple times for the same file in one turn — each call modifies the file, making subsequent "original" matches stale.`,
 	params: {
 		uri: { description: `Path to the file. Can be absolute (e.g. \`/Users/you/project/src/foo.ts\`) or relative to the workspace root (e.g. \`src/foo.ts\`, \`README.md\`).` },
 		edits: { description: editsDescription }
