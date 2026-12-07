@@ -97,6 +97,7 @@ let unreadThreadIds: string[] = []
 const unreadThreadListeners: Set<() => void> = new Set()
 
 const queuedMessageListeners: Set<(threadId: string) => void> = new Set()
+const wakeRuleListeners: Set<(threadId: string) => void> = new Set()
 
 const mcpListeners: Set<() => void> = new Set()
 
@@ -216,6 +217,12 @@ export const _registerServices = (accessor: ServicesAccessor) => {
 	disposables.push(
 		chatThreadsStateService.onDidChangeQueuedMessage(({ threadId }) => {
 			queuedMessageListeners.forEach(l => l(threadId))
+		})
+	)
+
+	disposables.push(
+		chatThreadsStateService.onDidChangeWakeRules((threadId) => {
+			wakeRuleListeners.forEach(l => l(threadId))
 		})
 	)
 
@@ -678,6 +685,31 @@ export const useQueuedMessages = (threadId: string) => {
 	}, [chatThreadsService, threadId])
 	return s
 }
+
+// How many wake rules each thread has armed: its "standby" state. Derived from the rule
+// store rather than stored on the thread, so disarming a rule clears the indicator without
+// a turn, and reading it costs a list of in-memory rules.
+export const useWakeRuleCounts = (): Record<string, number> => {
+	const accessor = useAccessor()
+	const chatThreadsService = accessor.get('IChatThreadService')
+	const compute = () => {
+		const out: Record<string, number> = {}
+		for (const threadId of Object.keys(chatThreadsState.allThreads)) {
+			const count = chatThreadsService.listWakeRules(threadId).length
+			if (count > 0) out[threadId] = count
+		}
+		return out
+	}
+	const [counts, setCounts] = useState(compute)
+	useEffect(() => {
+		setCounts(compute())
+		const listener = () => setCounts(compute())
+		wakeRuleListeners.add(listener)
+		return () => { wakeRuleListeners.delete(listener) }
+	}, [chatThreadsService])
+	return counts
+}
+
 // roughly gets the active URI - this is used to get the history of recent URIs
 export const useActiveURI = () => {
 	const accessor = useAccessor()

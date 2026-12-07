@@ -804,6 +804,9 @@ export interface IChatThreadService {
 	/** Arm a wake rule; it starts a turn by itself when the watched children settle. */
 	addWakeRule(request: AddWakeRuleRequest): WakeRuleView
 
+	/** Fires with the thread id whenever its armed wake rules change. */
+	onDidChangeWakeRules: Event<string>;
+
 	/** The rules armed on a thread, with the children's current statuses. */
 	listWakeRules(parentThreadId: string): WakeRuleView[]
 
@@ -889,6 +892,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	private readonly _wakeBudgetSpentOfThreadId = new Map<string, number>()
 	private readonly _pendingWakeFlushOfThreadId = new Map<string, ReturnType<typeof setTimeout>>()
 	private readonly _wakeDeadlineTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+	// Fired when a thread's rule set changes (armed, disarmed, expired, or spent). The
+	// sidebar's standby dot reads the store through this; without it a cancelled rule would
+	// leave the indicator up until the next unrelated re-render.
+	private readonly _onDidChangeWakeRules = new Emitter<string>()
+	readonly onDidChangeWakeRules: Event<string> = this._onDidChangeWakeRules.event
 	private readonly _onDidChangeQueuedMessage = new Emitter<{ threadId: string }>();
 	readonly onDidChangeQueuedMessage: Event<{ threadId: string }> = this._onDidChangeQueuedMessage.event;
 	getQueuedMessages(threadId: string): QueuedMessage[] {
@@ -3979,6 +3988,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			deadlineAt: request.bySeconds !== null && request.bySeconds > 0 ? now + request.bySeconds * 1000 : null,
 		}
 		this._wakeRulesOfThreadId.set(parent.id, [...rules, rule])
+		this._onDidChangeWakeRules.fire(parent.id)
 		if (rule.deadlineAt !== null) {
 			const key = `${parent.id}:${wakeId}`
 			this._wakeDeadlineTimers.set(key, setTimeout(() => this._noteWakeEvent(parent.id), Math.max(0, rule.deadlineAt - now)))
@@ -3997,6 +4007,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			throw new Error(`No wake rule named "${wakeId}" is armed.${armed}`)
 		}
 		this._removeWakeRule(parentThreadId, wakeId)
+		this._onDidChangeWakeRules.fire(parentThreadId)
 		return { wakeId, cancelled: true }
 	}
 
@@ -4052,6 +4063,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			kept.push({ ...rule, watching: remaining })
 		}
 		if (kept.length > 0) this._wakeRulesOfThreadId.set(parentThreadId, kept)
+		if (kept.length !== rules.length) this._onDidChangeWakeRules.fire(parentThreadId)
 	}
 
 	/**
@@ -4084,6 +4096,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			entries.push({ wakeId: rule.wakeId, mode: rule.mode, attach: rule.attach, deadline: fired.deadline, children: view.watching })
 		}
 		if (entries.length === 0) return
+		// The rules that fired are gone, so the thread is no longer on standby whether or not
+		// delivery succeeds below.
+		this._onDidChangeWakeRules.fire(parentThreadId)
 
 		const spent = this._wakeBudgetSpentOfThreadId.get(parentThreadId) ?? 0
 		if (spent >= WAKE_BUDGET) return

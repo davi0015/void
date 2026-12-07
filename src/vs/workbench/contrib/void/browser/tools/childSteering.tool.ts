@@ -67,7 +67,7 @@ The message is the child's next instruction, and its whole input for this turn: 
 		const delegation = delegationServiceOf(ctx)
 		// Resolution and the run both happen inside `continueSubagent`; it throws when
 		// the child is not this thread's, which `_runToolCall` turns into a tool error.
-		const { childThreadId: resolved, result } = delegation.continueSubagent({
+		const { result } = delegation.continueSubagent({
 			parentThreadId: threadId,
 			childThreadId: childThreadId ?? undefined,
 			alias: alias ?? undefined,
