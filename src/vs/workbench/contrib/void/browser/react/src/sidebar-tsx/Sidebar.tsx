@@ -10,6 +10,7 @@ import { useChatThreadsState, useIsDark } from '../util/services.js';
 import '../styles.css'
 import { SidebarChat } from './SidebarChat.js';
 import ErrorBoundary from './ErrorBoundary.js';
+import { SidebarCrashFallback } from './SidebarCrashFallback.js';
 
 export const Sidebar = ({ className }: { className: string }) => {
 
@@ -31,7 +32,12 @@ export const Sidebar = ({ className }: { className: string }) => {
 		>
 
 			<div className={`w-full h-full`}>
-				<ErrorBoundary resetKey={currentThreadId}>
+				{/* The fallback has to be able to change the reset key, or this boundary is
+				 * terminal: the only control that changes `currentThreadId` lives inside it. */}
+				<ErrorBoundary
+					resetKey={currentThreadId}
+					fallback={(error, reset) => <SidebarCrashFallback error={error} onRetry={reset} />}
+				>
 					<SidebarChat />
 				</ErrorBoundary>
 

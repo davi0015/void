@@ -6,9 +6,17 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { WarningBox } from '../void-settings-tsx/WarningBox.js';
 
+/**
+ * A fallback can be a node, or a render function that receives the error and a
+ * `reset` callback. The node form cannot reset anything (the boundary owns that
+ * state), so a fallback that offers "try again" or that wants to show what threw
+ * has to be the function form.
+ */
+export type ErrorBoundaryFallback = ReactNode | ((error: Error, reset: () => void) => ReactNode);
+
 interface Props {
 	children: ReactNode;
-	fallback?: ReactNode;
+	fallback?: ErrorBoundaryFallback;
 	onDismiss?: () => void;
 	/**
 	 * Changing this value clears a caught error. An error thrown during one render
@@ -66,6 +74,11 @@ class ErrorBoundary extends Component<Props, State> {
 		if (this.state.hasError && this.state.error) {
 			// If a custom fallback is provided, use it
 			if (this.props.fallback) {
+				// The function form gets the failure and the boundary's own reset, so a
+				// fallback can offer "try again" and show what threw.
+				if (typeof this.props.fallback === 'function') {
+					return this.props.fallback(this.state.error, () => this.reset());
+				}
 				return this.props.fallback;
 			}
 
