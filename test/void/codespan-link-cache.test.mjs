@@ -33,6 +33,8 @@
 import { describe, test, before } from 'node:test'
 import assert from 'node:assert/strict'
 import * as h from './harness.mjs'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 // StorageScope.APPLICATION / StorageTarget.USER, for seeding a raw legacy blob.
 // Const enums, so they are inlined at the call sites in the service too.
@@ -208,6 +210,49 @@ describe('codespan link cache', () => {
 
 			assert.ok('9' in persisted, `an unloaded write pruned by message index: indices = [${Object.keys(persisted).join(', ')}]`)
 			assert.equal(persisted['0']?.['a.ts']?.displayText, 'a.ts', 'an unloaded write dropped a live entry')
+		})
+	})
+
+	// Resolving a codespan is a read. It used to open models from disk to answer the
+	// question — one per file the conversation had ever touched, once per codespan —
+	// and hold each for the session: a TextModel reference, a FileEditorInput2 and an
+	// onDidChangeReadonly listener each. Measured in a thread that reviewed a diff
+	// set: 1445 such listeners of 1837 total, the workspace leak detector firing.
+	test('resolving a codespan does not hold a model for the files it searches', async () => {
+		await h.withScenario('codespan-link/no-model-leak', async (s) => {
+			const names = ['a.ts', 'b.ts', 'c.ts']
+			for (const n of names) writeFileSync(join(s.dirs.workspacePath, n), 'export function someFunction() {}\n')
+
+			const result = await s.page.evaluate(async ({ names }) => {
+				const svc = globalThis.__voidChatThreadService
+				const models = svc._voidModelService
+				const id = svc.state.currentThreadId
+				const base = svc._workspaceContextService.getWorkspace().folders[0].uri
+				const uris = names.map((n) => base.with({ path: `${base.path}/${n}` }))
+
+				// The search set is "files the conversation touched"; patched so the fixture
+				// does not depend on how a tool row stores its params.
+				const original = svc._getAllSeenFileURIs
+				svc._getAllSeenFileURIs = () => uris
+				// Count initializations, not cached references: a path that does not load
+				// still costs one attempt per search, which is the cost being asserted on.
+				let opened = 0
+				const originalInitialize = models.initializeModel
+				models.initializeModel = async (uri) => { opened++; return originalInitialize(uri) }
+				await svc.generateCodespanLink({ codespanStr: 'someFunction', threadId: id })
+				const openedBySearch = opened
+
+				// Control, in both directions: asking for a model still initializes one.
+				await models.getModelSafe(uris[0])
+				const openedByGetModelSafe = opened - openedBySearch
+
+				models.initializeModel = originalInitialize
+				svc._getAllSeenFileURIs = original
+				return { openedBySearch, openedByGetModelSafe, searched: uris.length }
+			}, { names })
+
+			h.assertPersistence(`the resolution must not open a model for the ${result.searched} files it searched (opened ${result.openedBySearch})`, result.openedBySearch === 0, { subject: true })
+			h.assertPersistence('control: a model that is asked for is still initialized', result.openedByGetModelSafe === 1, {})
 		})
 	})
 })

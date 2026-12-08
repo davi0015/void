@@ -6024,10 +6024,19 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		if (codespanType === 'function-or-class') {
 
-
-			// check all prevUris for the target
-			for (const uri of prevUris) {
-				const { model } = await this._voidModelService.getModelSafe(uri)
+			// Only files whose model is already loaded. getModelSafe initializes a
+			// model from disk, and this loop ran over every file the conversation has
+			// ever touched, once per codespan: each initialization is a TextModel
+			// reference held for the session and a FileEditorInput2 behind it, which
+			// registers a listener on FilesConfigurationService.onDidChangeReadonly.
+			// Measured on a thread that reviewed a diff set: 1445 FileEditorInput2
+			// listeners of 1837 total, with the workspace listener-leak detector
+			// firing, and one failed read per path that does not exist (/tmp/x.diff).
+			// A codespan is a link into code the conversation has already opened;
+			// opening the rest of the repository to look for it is the wrong trade.
+			// The slice bounds the walk for a long conversation.
+			for (const uri of prevUris.slice(0, 24)) {
+				const { model } = this._voidModelService.getModel(uri)
 				try {
 					if (!model) continue
 
