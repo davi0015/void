@@ -600,8 +600,8 @@ Bug numbers are canonical across both documents — see [`thread-storage.md` §1
 | **M1** | **Folded into M2.** Was agent definitions and attenuation; both are dropped (§1, §5), and what remained had no consumer before a child exists. Budgets were deferred out of S8 and are now deprioritised entirely (§8) | — |
 | **M2** | Delegation — child threads with parent linkage, `alias` and full inheritance of the parent's context; `run_subagent`; `send_message` and `list_children`, so delegation is iterative and recoverable; depth-1 in `validateParams`; bounded result contract; cost rollup; child rendering with a transcript link. **No roles, no attenuated permissions, and nothing prunes a child** — a child's capability is its parent's and its data is as durable as a user thread's (§1, §2). **Shipped** — see the note below for the five deviations | Design, develop, test and review a feature through children, and the parent's peak context stays below what doing the same work inline needs |
 | **M3** | **Asynchronous children** — a spawn that returns a handle instead of a report, `collect_subagent` as the join, `cancel_subagent` as the escape, and the interrupt cascade removed so stopping a turn stops the *wait* rather than the child. `cancelled` and `interrupted` join the result contract; the volatile context lists children by status. See [M3](#m3-asynchronous-children) for the contract and the tests. **Split:** the tree UI, aggregate status, approval routing for non-visible children and failure isolation move to M3.5, and the shared residency budget stays with [`thread-storage.md`](./thread-storage.md) §2.2. Caps are still measured, not pre-built (§6); M3 is what makes the IPC burst measurable | Two children spawned in one turn start within seconds of each other; `collect` with a 0 s timeout returns `running`; a cancelled child's files survive; a user message during a child's run is answered without losing the report; stopping a turn leaves the child running |
-| **M3.5** | The orchestration surface — parent→child tree, aggregate status per fan-out, approval routing for children the user cannot see, and the failure-isolation affordances that make one bad child obvious without reading each report | A fan-out of a dozen children is legible from the parent row alone; a child needing approval is reachable in one click |
-| **M4** | Context inheritance and routing — `fork_subagent`; an optional model argument on the spawn call, so a parent can route a child to a cheaper model; declarative pipeline and parallel stages | A fork inherits the parent's compaction state consistently, not raw pre-boundary messages |
+| **M3.5** | The orchestration surface — parent→child tree, aggregate status per fan-out, approval routing for children the user cannot see, and the failure-isolation affordances that make one bad child obvious without reading each report. See [M3.5](#m35-the-orchestration-surface) | A fan-out of a dozen children is legible from the parent row alone; a child needing approval is reachable in one click |
+| **M4** | Context inheritance and routing — `fork_subagent`; an optional model argument on the spawn call, so a parent can route a child to a cheaper model. **Pipelines are wake rules, not a DSL** — see [M4](#m4-routing-and-inheritance). **Model argument shipped (#203); fork not built** | A fork inherits the parent's compaction state consistently, not raw pre-boundary messages |
 | **M5** | Scoped implementation — writer children with explicit file partitioning; worktree-per-child isolation; optional JS orchestration sandbox | Deleting a parent removes children and their images; parallel writers do not lose updates |
 
 **M2 shipped, with five deviations.** None of them changes the capability; each is a place
@@ -803,6 +803,121 @@ contract, the loop's interrupt handling, `collect`, `cancel`, the volatile-conte
 the statuses cannot land independently and be useful. The commits separate as: contract
 change, collect, cancel and interrupts, lifecycle (load-time `interrupted`), context line.
 Reviewing them in that order is reviewing one decision and its consequences.
+
+## M3.5: the orchestration surface
+
+**Status: not built, except the peek.** `list_children` carries `current` — the phase, the tool, the
+argument and the elapsed time (#203) — so a manager already has the early-warning surface. The row's
+live step, the aggregate, approval routing, failure isolation and the tree are future work.
+
+M3 made children concurrent, and that moved the problem: a fan-out is now three to a dozen runs
+the user cannot see, and the only place it is legible is the parent's delegation row. §10 promised
+that row a live status; M3 left it a bare header with the alias. The rest of the surface is the
+same paragraph, one milestone later.
+
+**Six parts, in the order they pay off.**
+
+1. **The live step.** What the child is doing right now — the current tool name and a clipped
+   argument, or "waiting for the model" — read from `streamState[childId]` (which holds
+   `toolInfo` while a tool runs). The row says `run_command: npm test`, not "Subagent working".
+   This is the same state [the peek](./wake-rules.md) hands the model, so the user and the manager
+   never disagree about what a child is doing.
+2. **The aggregate.** One line on the parent row: `2 running · 1 done · 1 error`. A fan-out is a
+   decision the manager made, and its shape should be readable without opening six reports. The
+   collect row already says "N settled"; the spawn row is where a fan-out begins and currently says
+   nothing.
+3. **The peek as data.** `list_children` gains `current` (`{ step, startedAt, elapsedMs }`), so a
+   manager can redirect a child that is on the wrong tree without collecting it. Defined in the wake
+   design; listed here because it is the same read the row renders.
+4. **Approval routing.** A child parked on a permission request must be reachable from the parent's
+   row: "needs permission: `run_command`" with one click that opens the child's transcript focused
+   on the approval. Today the `blocked` status surfaces only inside a collected report, and the
+   notification is the only door — which fails exactly when the user is not watching.
+5. **Failure isolation.** An errored child is marked on the row, named, and does not fail its
+   siblings or the parent's turn. The last two are already true (one child's outcome is one value);
+   the first is not, and "one of five failed" is currently invisible until the reports are read.
+6. **The tree.** Children indent under the spawn row they came from — `parentToolCallId` is already
+   stored — one level deep, and only over rows that exist in the transcript. Not a sidebar tree: the
+   history list excludes children by design (§2), and the transcript is where the parent's work is
+   read.
+
+**What it is not.** No nested card that renders the child's transcript inline: the row plus its
+`View` control already reaches it, and inlining a second conversation inside the first is how a
+parent's context gets spent on a child's. No tab per child: spawning must not turn a fan-out into a
+strip of tabs (§2).
+
+**Rendering.** `.tsx` is outside the compiler's type check, so the new fields and states are
+invisible to `gulp compile` and every state assertion passes while the row renders nothing. The
+row entries (`builtinToolNameToComponent`, `toolNameToDesc`) and the render itself need an
+end-to-end assertion, not just a type check.
+
+**Acceptance.** A fan-out of a dozen children is legible from the parent row alone — how many run,
+how many are done, which failed; a child that needs permission is reachable and approvable in one
+click, from the parent row, without a notification; the live step changes as the child works.
+
+## M4: routing and inheritance
+
+**Status: partially built.** The `model` argument shipped in #203 — resolved before the child exists,
+refused with the available list when it does not resolve, recorded as `lastRunModel`. `fork_subagent`
+is not built. Pipelines need no further code: [wake rules](./wake-rules.md) are the mechanism, and
+they shipped in the same PR.
+
+Two capabilities, both about what a child *is* rather than what it does: the model it runs on, and
+the context it starts with.
+
+### Per-child model
+
+`run_subagent` gains an optional `model` (`"provider/model"`). Absent, the child inherits the
+parent's selection, which is what happens today and stays the default (`chatThreadService.ts:3765`
+passes it into the child's `draftModelSelection`). Present, it overrides that one field and nothing
+else — the child's mode stays one rung down, its permissions stay the parent's, its context stays
+empty.
+
+- **Validated at spawn.** The model must be in `modelService.getModels()` and routable. A refusal
+  names the models that exist; a silent no-op is the failure this requirement calls out, because a
+  manager would route a sweep to a cheap model, get an expensive one, and never know.
+- **Recorded.** The child stores what it last ran on (`lastRunModel`), so a later turn or a restart
+  can say it, and the delegation row shows it. Model is a fact about the run, like `resultStatus`.
+- **Failure belongs in the parent's turn.** A model with no key fails at spawn, where the manager
+  can choose another, not at the child's first request where nothing can react.
+
+Not included: per-child reasoning effort, temperature, or any other per-run setting. The model is
+the axis this costs little and pays most; the others are guesses until someone measures them.
+
+### `fork_subagent`
+
+A child that starts with the parent's context instead of an empty array. The use is narrow and real:
+a reviewer that must see the change and the conversation that produced it, or a second pass that
+continues the parent's reasoning rather than re-deriving it from files.
+
+The invariants:
+
+- **It copies the projection, not the log.** A compacted parent forks from the summary plus the
+  post-boundary messages — the same thing the parent's next request would carry. Forking from raw
+  pre-boundary messages would hand the child what the parent itself no longer sends, which is how a
+  fork's conclusions stop matching the parent's.
+- **It cannot mutate the parent.** A fork is a new `ThreadType` with copied messages; editing it,
+  compacting it, or deleting it leaves the parent untouched.
+- **It is opt-in and visible.** A `fork: true` on the spawn, a line in the child's prompt saying
+  what it inherited, and a badge on its row. A child that believes it was briefed but was not — or
+  the reverse — writes a report the manager misreads.
+
+### Pipelines are wake rules, not a DSL
+
+The delivery table's M4 row also listed "declarative pipeline and parallel stages". With handles
+plus `collect_subagent` (M3) and [wake rules](./wake-rules.md), a pipeline is expressible in the
+tools the model already has: spawn the stage, register `wake(after: [...], mode: all)`, and the
+wake turn spawns the next stage. A pipeline DSL would be a second way to say that, with its own
+persistence, failure semantics and UI, and no capability the pair lacks.
+
+**Dropped**, then, and the condition to reopen it is a measurement: models failing to express a
+two-stage fan-out through handles and wakes often enough that the second way earns its
+maintenance. That is the same rule this document applied to the declarative batch in §6, and it
+turned out right there.
+
+**Acceptance.** `run_subagent(model: X)` produces a child whose report names X, or is refused with
+the list of models; a fork of a compacted parent sees the summary and not the pre-boundary
+messages; a two-stage pipeline runs to completion with no user turn between stages.
 
 ## Non-goals
 
