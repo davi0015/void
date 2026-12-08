@@ -41,23 +41,22 @@ export const runPersistentCommandToolCore: ToolDefinitionCore<'run_persistent_co
 	},
 
 	stringOfResult: (params, result) => {
-		const { resolveReason, result: result_, elapsedMs } = result
+		const { resolveReason, result: result_, elapsedMs, silenceMs } = result
 		const { persistentTerminalId, timeoutSeconds } = params
 		// success
 		if (resolveReason.type === 'done') {
 			return `${result_}\n(exit code ${resolveReason.exitCode})`
 		}
-		// bg command. The elapsed time is measured, not assumed: reporting the configured
-		// timeout read as the wait that happened, and after a shell-integration or busy-
-		// terminal delay the two differ by seconds.
+		// Both numbers are measured, not assumed: the wait and the silence at the end of it.
+		// Reporting the configured timeout as though it were the wait was what made the old
+		// contract unpredictable - a chatty command ran longer, a quiet one stopped early.
 		const waited = `${Math.round(elapsedMs / 100) / 10}s`
+		const silence = `${Math.round(silenceMs / 1000)}s`
 		const stillRunning = `The command keeps running in terminal ${persistentTerminalId} — check it later with read_terminal(terminal_id="${persistentTerminalId}"). Do NOT run sleep or any wait command to wait for it.`
-		if (resolveReason.reason === 'inactivity') {
-			return `${result_}\nCommand is still running after ${waited} — no output for ${timeoutSeconds}s. It may be waiting for input (e.g. a pager, y/n prompt). ${stillRunning}`
+		if (resolveReason.reason === 'interrupted') {
+			return `${result_}\nThe run was stopped while the command was still going (${waited}). ${stillRunning}`
 		}
-		// The backstop is a fixed total-wait cap (see terminalToolService),
-		// independent of the silence window.
-		return `${result_}\nCommand is still running after ${waited}, the longest a single wait is allowed to take (${MAX_TERMINAL_TIMEOUT_SECONDS}s). ${stillRunning}`
+		return `${result_}\nCommand is still running after ${waited} — no output for the last ${silence} (timeout_seconds: ${timeoutSeconds}s). It may be waiting for input (e.g. a pager, y/n prompt). ${stillRunning}`
 	},
 
 	title: { done: 'Ran terminal', proposed: 'Run terminal', running: 'Running terminal' },

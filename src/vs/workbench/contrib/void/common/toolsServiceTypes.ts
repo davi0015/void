@@ -12,8 +12,23 @@ import type { ChatMode } from './voidSettingsTypes.js';
 
 
 export type TerminalResolveReason =
-	| { type: 'timeout', reason: 'inactivity' | 'backstop' }
+	// A call waits at most `timeout_seconds` from the send. The two ways it can stop waiting
+	// early are the deadline and the user; silence is a diagnosis (`silenceMs`), not a clock.
+	| { type: 'timeout', reason: 'deadline' | 'interrupted' }
 	| { type: 'done', exitCode: number }
+
+/** One command this tool ran in a terminal, for `last_n_commands` without shell integration. */
+export type CommandLedgerEntry = {
+	command: string
+	startedAt: number
+	endedAt: number | null
+	exitCode: number | null
+	/** The xterm marker line the command was sent at, so its output can be sliced back out. */
+	startLine: number
+}
+
+/** How many ledger entries a terminal keeps. */
+export const MAX_COMMAND_LEDGER = 20
 
 export type LintErrorItem = { code: string, message: string, startLineNumber: number, endLineNumber: number }
 
@@ -313,8 +328,8 @@ export type BuiltinToolResultType = {
 	'write_scratch': { fsPath: string, bytes: number },
 	'delete_scratch': { fsPath: string },
 	// ---
-	'run_command': { result: string; resolveReason: TerminalResolveReason; elapsedMs: number },
-	'run_persistent_command': { result: string; resolveReason: TerminalResolveReason; elapsedMs: number },
+	'run_command': { result: string; resolveReason: TerminalResolveReason; elapsedMs: number; silenceMs: number },
+	'run_persistent_command': { result: string; resolveReason: TerminalResolveReason; elapsedMs: number; silenceMs: number },
 	'open_persistent_terminal': { persistentTerminalId: string },
 	'kill_persistent_terminal': {},
 	// --- terminal read ---
