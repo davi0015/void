@@ -54,6 +54,8 @@ import { IHostService } from '../../../services/host/browser/host.js';
 import { INativeHostService } from '../../../../platform/native/common/native.js';
 import { IDirectoryStrService } from '../common/directoryStrService.js';
 import { buildTestMessages, runSimulatedStream } from './chatThreadDevTools.js';
+// Side-effect import: installs the ResizeObserver loop probe before the sidebar mounts.
+import './roLoopProbe.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { IMCPService } from '../common/mcpService.js';
 import { RawMCPToolCall } from '../common/mcpServiceTypes.js';
