@@ -1,5 +1,10 @@
 # The terminal command contract
 
+**Shipped** (#202). `timeout_seconds` is one deadline measured from the send, setup is capped
+inside the budget with a marker fallback, the result carries `elapsedMs`/`silenceMs`, a per-terminal
+ledger answers `last_n_commands` without shell integration, and multi-line persistent commands are
+sent with bracketed paste on the shells that implement it.
+
 `run_persistent_command` and `run_command` expose a bound the caller cannot predict. Three numbers
 govern one call and the tool description names none of them accurately:
 
@@ -69,21 +74,21 @@ way to look at it; a temporary terminal is killed at the deadline, as today.
 
 ## 4. The result
 
-`resolveReason` becomes a three-valued status; the field keeps its name so call sites and tests
-change in one pass:
+`resolveReason` keeps its name and loses two of its three reasons, so call sites and tests change
+in one pass:
 
-| status | when | carries |
+| reason | when | carries |
 |---|---|---|
-| `done` | the shell reported the command finished | `exitCode`, `elapsedMs` |
-| `deadline` | `timeout_seconds` expired first | `elapsedMs`, `silenceMs`, the output so far, and a line saying it is still running |
-| `killed` | a temporary terminal's process was stopped at the deadline | `elapsedMs`, the output so far |
+| `done` | the shell reported the command finished | `exitCode` |
+| `timeout` / `deadline` | `timeout_seconds` expired first | the output so far, and a line saying it is still running |
+| `timeout` / `interrupted` | the user stopped the run | the output so far |
 
-`elapsedMs` is measured, not assumed, and is the number the message prints. `inactivity` and
-`backstop` disappear: they were two names for the same status with different causes, and the
-difference belongs in the diagnosis line, not the status.
+Every result also carries `elapsedMs` and `silenceMs`, both measured rather than assumed.
+`inactivity` and `backstop` are gone: they were two names for the same outcome with different
+causes, and the cause belongs in the message, not the status.
 
-`run_command`'s temporary terminals keep their contract — killed at the deadline, because an
-ephemeral pty that outlives the call leaks a process nobody can reach.
+`run_command`'s temporary terminals are still killed at the deadline — the pty is disposed when the
+call settles — but that is a consequence of the terminal being ephemeral, not a third status.
 
 ## 5. Command history without shell integration
 
@@ -92,11 +97,10 @@ commands have been detected", `:529`). On cmd, wsl and custom profiles that is e
 the argument is unusable on the shells the marker path exists for.
 
 The service already knows the commands it sent: it writes them, and on the marker path it reads
-back their exit codes. It will keep a bounded ledger per terminal — `{ command, startedAt, endedAt,
-exitCode, startLine }`, at most 20 entries, cleared when the terminal is disposed — and answer
-`last_n_commands` from the ledger plus the scrollback slice between recorded markers. The start
-marker already exists per call (`:721-724`); the change is to retain markers in the ledger instead
-of disposing them with the call.
+back their exit codes. It keeps a bounded ledger per terminal — `{ command, startedAt, endedAt,
+exitCode, startLine }`, at most 20 entries, in memory — and answers `last_n_commands` from the
+ledger plus the scrollback slice between recorded markers. The start marker already existed per
+call; the change was to record its line in the ledger instead of disposing it with the call.
 
 Commands the **user** typed are not in the ledger, and the result says so: "the last 2 commands the
 tool ran", not "the last 2 commands in this terminal". Pretending to detect what we cannot see is
