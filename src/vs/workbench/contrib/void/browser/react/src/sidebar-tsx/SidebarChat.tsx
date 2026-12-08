@@ -2566,6 +2566,30 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 	// compensation when not at the bottom because a total-height delta cannot say
 	// whether content grew above or below. The anchor can: growth above the
 	// reading position moves it, growth below leaves it still.
+	// Diagnostic for a scroll loop. Chrome reports one as "ResizeObserver loop
+	// completed with undelivered notifications": a layout change inside an
+	// observation batch re-armed the observer, and the message names neither the
+	// observer nor what moved. Counting deliveries per frame in the callbacks names
+	// both, in one line, and costs a number comparison when nothing is wrong. Left
+	// on deliberately: the next loop explains itself instead of needing DevTools.
+	const roTraceRef = useRef<{ content: { frame: number, count: number }, scroll: { frame: number, count: number } }>({
+		content: { frame: -1, count: 0 },
+		scroll: { frame: -1, count: 0 },
+	})
+	const traceRo = useCallback((kind: 'content' | 'scroll', scrollEl: HTMLElement, contentEl: HTMLElement) => {
+		const slot = roTraceRef.current[kind]
+		// ~8 ms per bucket: several deliveries inside one bucket is the loop, one per
+		// frame is ordinary.
+		const frame = Math.floor(performance.now() / 8)
+		if (slot.frame !== frame) {
+			slot.frame = frame
+			slot.count = 0
+		}
+		slot.count++
+		if (slot.count !== 3) return
+		const mounted = totalCountRef.current - mountStartRef.current
+		console.log(`[void-scroll-trace] kind=${kind} n=${slot.count} contentH=${contentEl.offsetHeight} target=${scrollEl.clientHeight * VIEWPORT_FILL_FACTOR} mountStart=${mountStartRef.current} mounted=${mounted} total=${totalCountRef.current} children=${contentEl.children.length} scrollTop=${Math.round(scrollEl.scrollTop)} scrollH=${scrollEl.scrollHeight} clientH=${scrollEl.clientHeight} pinned=${isAtBottomRef.current}`)
+	}, [])
 	const anchorRef = useRef<{ el: Element, top: number, scrollTop: number } | null>(null)
 	const captureAnchor = useCallback((scrollEl: HTMLElement) => {
 		const contentEl = contentRef.current
@@ -2710,6 +2734,7 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		let prevWidth = scrollEl.clientWidth
 
 		const contentRo = new ResizeObserver(() => {
+			traceRo('content', scrollEl, contentEl)
 			const contentH = contentEl.offsetHeight
 			const target = scrollEl.clientHeight * VIEWPORT_FILL_FACTOR
 
@@ -2765,6 +2790,7 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		contentRo.observe(contentEl)
 
 		const scrollRo = new ResizeObserver(() => {
+			traceRo('scroll', scrollEl, contentEl)
 			updateStickyQuestion(scrollEl)
 			// When the scroll container resizes (e.g. CommandBarInChat
 			// file-details panel opens/closes), the viewport height changes
@@ -2787,7 +2813,7 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		scrollRo.observe(scrollEl)
 
 		return () => { contentRo.disconnect(); scrollRo.disconnect() }
-	}, [scrollContainerRef, captureAnchor])
+	}, [scrollContainerRef, captureAnchor, traceRo])
 
 	const expandUp = useCallback(() => {
 		const scrollEl = scrollContainerRef.current
