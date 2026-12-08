@@ -5,7 +5,7 @@
 
 import React, { startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, KeyboardEvent } from 'react';
 import { CopyButton, IconShell1 } from '../markdown/ApplyBlockHoverButtons.js';
-import { useAccessor, useChatThreadsState, useRunningThreadIds, useSettingsState, useUnreadThreadIds } from '../util/services.js';
+import { useAccessor, useChatThreadsState, useRunningThreadIds, useSettingsState, useUnreadThreadIds, useWakeRuleCounts } from '../util/services.js';
 import { IconX } from './SidebarChat.js';
 import { StatusIndicator } from '../markdown/ApplyBlockHoverButtons.js';
 import { Check, ChevronDown, ChevronRight, Copy, Globe, Icon, LoaderCircle, Lock, Plus, Trash2, UserCheck, X } from 'lucide-react';
@@ -23,12 +23,20 @@ const numInitialThreads = 3
 //   orange  — genuinely awaiting approval (an actionable tool_request;
 //             the parked 'waiting_tools' state never shows this)
 //   green   — run finished while the user was elsewhere (unread)
-const threadStatusDot = (isRunning: IsRunningType | undefined, isUnread: boolean) => {
+const threadStatusDot = (isRunning: IsRunningType | undefined, isUnread: boolean, standbyCount: number) => {
 	if (isRunning === 'LLM' || isRunning === 'tool' || isRunning === 'waiting_tools' || isRunning === 'idle')
 		return <LoaderCircle className='animate-spin shrink-0' size={10} />
 	if (isRunning === 'awaiting_user')
 		return <StatusIndicator indicatorColor='orange' className='shrink-0'
 			data-tooltip-id='void-tooltip' data-tooltip-content='Waiting for approval' data-tooltip-place='bottom' />
+	// Standby outranks unread: a thread with an armed wake rule is still working, and the
+	// green dot would say it finished. Without this the only two states were "running" and
+	// "idle", so an agent waiting on its children was indistinguishable from a dead one.
+	if (standbyCount > 0)
+		return <StatusIndicator indicatorColor='yellow' className='shrink-0'
+			data-tooltip-id='void-tooltip'
+			data-tooltip-content={`On standby — waiting on ${standbyCount} wake rule${standbyCount === 1 ? '' : 's'}`}
+			data-tooltip-place='bottom' />
 	if (isUnread)
 		return <StatusIndicator indicatorColor='green' className='shrink-0'
 			data-tooltip-id='void-tooltip' data-tooltip-content='Finished — unread' data-tooltip-place='bottom' />
@@ -109,6 +117,7 @@ export const PastThreadsList = React.memo(({ className = '' }: { className?: str
 	const { allThreads, currentWorkspaceUri } = threadsState
 
 	const runningThreadIds = useRunningThreadIds()
+	const wakeRuleCounts = useWakeRuleCounts()
 
 	if (!allThreads) {
 		return <div key="error" className="p-1">{`Error accessing chat history.`}</div>;
@@ -137,6 +146,7 @@ export const PastThreadsList = React.memo(({ className = '' }: { className?: str
 						hoveredIdx={hoveredIdx}
 						setHoveredIdx={setHoveredIdx}
 						isRunning={runningThreadIds[pastThread.id]}
+						standbyCount={wakeRuleCounts[pastThread.id] ?? 0}
 					/>
 				);
 			})}
@@ -349,12 +359,13 @@ const TrashButton = ({ threadId }: { threadId: string }) => {
 	)
 }
 
-const PastThreadElement = ({ pastThread, idx, hoveredIdx, setHoveredIdx, isRunning }: {
+const PastThreadElement = ({ pastThread, idx, hoveredIdx, setHoveredIdx, isRunning, standbyCount }: {
 	pastThread: ThreadType,
 	idx: number,
 	hoveredIdx: number | null,
 	setHoveredIdx: (idx: number | null) => void,
 	isRunning: IsRunningType | undefined,
+	standbyCount: number,
 }
 
 ) => {
@@ -432,7 +443,7 @@ const PastThreadElement = ({ pastThread, idx, hoveredIdx, setHoveredIdx, isRunni
 	>
 		<div className="flex items-center justify-between gap-1">
 			<span className="flex items-center gap-2 min-w-0 overflow-hidden">
-				{threadStatusDot(isRunning, unreadThreadIds.includes(pastThread.id))}
+				{threadStatusDot(isRunning, unreadThreadIds.includes(pastThread.id), standbyCount)}
 				{/* name */}
 				<span className="truncate overflow-hidden text-ellipsis"
 					data-tooltip-id='void-tooltip'
@@ -475,6 +486,7 @@ export const SidebarThreadTabs = React.memo(() => {
 
 	const threadsState = useChatThreadsState()
 	const runningThreadIds = useRunningThreadIds()
+	const wakeRuleCounts = useWakeRuleCounts()
 	const unreadThreadIds = useUnreadThreadIds()
 
 	const { allThreads, currentThreadId, pinnedThreadIds, currentWorkspaceUri } = threadsState
@@ -860,6 +872,7 @@ export const SidebarThreadTabs = React.memo(() => {
 					const t = allThreads[id]!
 					const isActive = id === activeTabId
 					const isRunning = runningThreadIds[id]
+					const standbyCount = wakeRuleCounts[id] ?? 0
 
 					// Phase E commit 5 — workspace provenance indicator. The icon
 					// slot is shared with the running-state spinner above; running
@@ -1129,7 +1142,7 @@ export const SidebarThreadTabs = React.memo(() => {
 							data-tooltip-content={isEditingThis ? '' : tooltipLabel}
 							data-tooltip-place='bottom'
 						>
-							{threadStatusDot(isRunning, unreadThreadIds.includes(id)) ?? (tabIsForeign
+							{threadStatusDot(isRunning, unreadThreadIds.includes(id), standbyCount) ?? (tabIsForeign
 								? <span
 											className='shrink-0 inline-flex items-center'
 											data-tooltip-id='void-tooltip'

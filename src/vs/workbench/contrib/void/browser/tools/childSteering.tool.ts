@@ -67,13 +67,18 @@ The message is the child's next instruction, and its whole input for this turn: 
 		const delegation = delegationServiceOf(ctx)
 		// Resolution and the run both happen inside `continueSubagent`; it throws when
 		// the child is not this thread's, which `_runToolCall` turns into a tool error.
-		const { childThreadId: resolved, result } = delegation.continueSubagent({
+		const { result } = delegation.continueSubagent({
 			parentThreadId: threadId,
 			childThreadId: childThreadId ?? undefined,
 			alias: alias ?? undefined,
 			message,
 		})
-		return { result, interruptTool: () => delegation.interruptSubagent(resolved) }
+		// Stopping the parent's turn stops the WAIT, never the child (§M3, §2). The child
+		// keeps running and records its own outcome on its thread, so a later
+		// `collect_subagent` returns the report; `cancel_subagent` is the deliberate act that
+		// stops work. Aborting the child here, as this used to, made a user interrupt during a
+		// follow-up kill a step of the plan it was interrupting.
+		return { result, interruptTool: () => { } }
 	},
 
 	stringOfResult: ({ alias, childThreadId }, result) => {
@@ -103,7 +108,7 @@ export const listChildrenToolCore: ToolDefinitionCore<'list_children'> = {
 
 Use this when you need a handle you no longer have: a long conversation can be summarised, and a summary does not carry the ids from earlier tool results. Nothing is lost — the children are still there, and this reads them back from where they are recorded.
 
-It takes no arguments and does not wait for anything. Each entry gives the \`child_thread_id\` to pass to \`send_message\`, the alias you coined, whether it is still working, and whether its last run finished (\`done\`) or stopped for a reason worth reading.`,
+It takes no arguments and does not wait for anything. Each entry gives the \`child_thread_id\` to pass to \`send_message\`, the alias you coined, whether it is still working, and whether its last run finished (\`done\`) or stopped for a reason worth reading. For a running child it also says what it is doing now — \`now: run_command — npm test (12s)\` — so a child on the wrong path can be redirected instead of waited on; \`model:\` names the model its last run used.`,
 	params: {},
 	approvalType: undefined,
 
@@ -132,7 +137,20 @@ It takes no arguments and does not wait for anything. Each entry gives the \`chi
 			const shortTask = task.length === 0
 				? 'task unavailable'
 				: task.length > 120 ? `${task.slice(0, 120)}…` : task
-			return `- ${child.alias ?? '(unnamed)'} — ${state} — ${child.childThreadId}\n  task: ${shortTask}`
+			// What it is doing right now: the manager's early-warning surface, and the same
+			// read the child's row shows the user. Without it a manager can only wait for a
+			// report it may not want, or cancel work that was about to finish.
+			const step = child.current
+				? `\n  now: ${child.current.phase === 'tool'
+					? `${child.current.tool ?? 'a tool'}${child.current.detail ? ` — ${child.current.detail}` : ''}`
+					: child.current.phase === 'model'
+						? 'waiting on the model'
+						: child.current.phase === 'approval'
+							? 'waiting for permission'
+							: 'parked on a background tool'} (${Math.round(child.current.elapsedMs / 100) / 10}s)`
+				: ''
+			const model = child.lastRunModel ? `\n  model: ${child.lastRunModel}` : ''
+			return `- ${child.alias ?? '(unnamed)'} — ${state} — ${child.childThreadId}\n  task: ${shortTask}${model}${step}`
 		})
 		return `Subagents of this thread (${result.children.length}):\n${lines.join('\n')}`
 	},

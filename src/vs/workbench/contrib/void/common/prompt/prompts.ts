@@ -171,6 +171,7 @@ export const builtinToolNames: BuiltinToolName[] = [
 	'run_command', 'run_persistent_command', 'open_persistent_terminal', 'kill_persistent_terminal', 'read_terminal',
 	'fetch_url', 'semantic_search', 'search_history', 'load_skill',
 	'run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent',
+	'wake', 'list_wakes', 'cancel_wake',
 ]
 const toolNamesSet = new Set<string>(builtinToolNames)
 export const isABuiltinToolName = (toolName: string): toolName is BuiltinToolName => {
@@ -248,7 +249,7 @@ export type VolatileSubagent = { alias: string, status: SubagentStatus | 'runnin
 // should prepend this to the latest user message (Phase B caching layout) rather
 // than embed it in the system message — keeping it out of the system message lets
 // the stable prefix and the full conversation history be prefix-cached across turns.
-export const chat_volatileContext = ({ workspaceFolders, openedURIs, activeURI, allTerminals, directoryStr, chatMode: mode, includeDirectoryListing = true, directoryDiff, defaultShell, scratchPath, children }: Pick<ChatPromptContext, 'workspaceFolders' | 'directoryStr' | 'openedURIs' | 'activeURI' | 'allTerminals' | 'chatMode'> & { includeDirectoryListing?: boolean, directoryDiff?: string | null, defaultShell?: string, scratchPath?: string, children?: VolatileSubagent[] }) => {
+export const chat_volatileContext = ({ workspaceFolders, openedURIs, activeURI, allTerminals, directoryStr, chatMode: mode, includeDirectoryListing = true, directoryDiff, defaultShell, scratchPath, children, wakes }: Pick<ChatPromptContext, 'workspaceFolders' | 'directoryStr' | 'openedURIs' | 'activeURI' | 'allTerminals' | 'chatMode'> & { includeDirectoryListing?: boolean, directoryDiff?: string | null, defaultShell?: string, scratchPath?: string, children?: VolatileSubagent[], wakes?: string | null }) => {
 	const terminalBlock = modeCanAct(mode) && allTerminals.length > 0
 		? allTerminals.map(t => {
 			const cmd = t.lastCommand ? ` — ${t.lastCommand}` : ''
@@ -305,7 +306,7 @@ ${directoryDiff}
 	return (`<volatile_context>
 Today's date is ${new Date().toDateString()}.
 
-${sysInfo}${subagentBlock ? `\n\n${subagentBlock}` : ''}${fsInfo ? `\n\n${fsInfo}` : ''}${diffInfo ? `\n\n${diffInfo}` : ''}
+${sysInfo}${subagentBlock ? `\n\n${subagentBlock}` : ''}${fsInfo ? `\n\n${fsInfo}` : ''}${diffInfo ? `\n\n${diffInfo}` : ''}${wakes ? `\n\n${wakes}` : ''}
 </volatile_context>`)
 }
 
@@ -448,6 +449,9 @@ You will be given instructions from the user, and may also receive a list of fil
 	if (mode === 'orchestrator') {
 		// M3: delegation is asynchronous, so the posture is "spawn, keep working, collect".
 		// One line says it, because the shape of a fan-out is the part a model gets wrong.
+		// The wake contract is the other half: a report that is not ready yet does not have to
+		// be waited on inside the turn, and that is what makes a pipeline unattended.
+		details.push("When the next step needs a report you do not have yet, arm a wake with the wake tool and end your turn instead of sitting on collect_subagent: the rule starts the turn when the children settle, and it fires once. list_wakes shows what is armed; cancel_wake disarms one without waking you. Never arm a rule and then collect the same children in the same turn - that pays for both.")
 		details.push(`Delegating does not wait: \`run_subagent\` returns a handle and the child keeps working while you do. Start every child a partition needs in the same turn so they run at the same time, then \`collect_subagent\` at the point you actually need their reports - not immediately after spawning, or you have paid for parallelism and not used it.`)
 		// The mode exists to make fan-out a posture rather than a per-turn decision, so
 		// these rules are about *dividing* the work — which no tool description can say,

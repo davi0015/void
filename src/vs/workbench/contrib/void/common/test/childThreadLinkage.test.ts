@@ -6,6 +6,7 @@
 import assert from 'assert';
 import {
 	ALIAS_MAX_CHARS,
+	childCurrentStepOf,
 	childThreadSeedOf,
 	ChildThreadCreation,
 	DelegatingThreadLike,
@@ -189,3 +190,60 @@ suite('ChildThreadLinkage', () => {
 		assert.strictEqual(atLimit.ok, true);
 	});
 });
+
+suite('ChildCurrentStep', () => {
+
+	const NOW = Date.parse('2026-12-04T10:00:00.000Z')
+
+	// What a manager sees when it asks a running child what it is doing. The failure this
+	// guards is a peek that reports a phase but not the thing a reader recognises — a manager
+	// told only "running" still cannot decide whether to cancel.
+
+	test('a tool step names the tool and the argument a reader recognises', () => {
+		const step = childCurrentStepOf(
+			{ isRunning: 'tool', toolInfo: { toolName: 'run_command', toolParams: { command: 'npm test', cwd: null } } },
+			NOW - 12_000,
+			NOW,
+		)
+		assert.ok(step, 'a running tool must produce a step')
+		assert.strictEqual(step.phase, 'tool')
+		assert.strictEqual(step.tool, 'run_command')
+		assert.strictEqual(step.detail, 'npm test', 'the command is the part a reader recognises')
+		assert.strictEqual(step.elapsedMs, 12_000)
+		assert.strictEqual(step.startedAt, new Date(NOW - 12_000).toISOString())
+	})
+
+	test('a model step has no tool and no arguments to describe', () => {
+		const step = childCurrentStepOf({ isRunning: 'LLM' }, NOW - 500, NOW)
+		assert.ok(step)
+		assert.strictEqual(step.phase, 'model')
+		assert.strictEqual(step.tool, null)
+		assert.strictEqual(step.detail, '')
+	})
+
+	test('waiting states are named, so a manager knows why nothing moves', () => {
+		assert.strictEqual(childCurrentStepOf({ isRunning: 'awaiting_user' }, NOW, NOW)?.phase, 'approval')
+		assert.strictEqual(childCurrentStepOf({ isRunning: 'waiting_tools' }, NOW, NOW)?.phase, 'detached')
+	})
+
+	test('a child that is not running has no step', () => {
+		assert.strictEqual(childCurrentStepOf(undefined, NOW, NOW), null)
+		// `idle` is a real state in the renderer (an interruptor with nothing to do) and must
+		// read the same as absent. The line after it is the control: the same function does
+		// answer for a running child, so the null above is not the function refusing everything.
+		assert.strictEqual(childCurrentStepOf({ isRunning: 'idle' }, NOW, NOW), null)
+		assert.notStrictEqual(childCurrentStepOf({ isRunning: 'tool', toolInfo: {} }, NOW, NOW), null)
+	})
+
+	test('a long argument is clipped, and a step with no recorded start begins now', () => {
+		const step = childCurrentStepOf(
+			{ isRunning: 'tool', toolInfo: { toolName: 'read_file', toolParams: { uriStr: 'x'.repeat(400) } } },
+			undefined,
+			NOW,
+		)
+		assert.ok(step)
+		assert.ok(step.detail.length <= 121, `detail was not clipped (${step.detail.length} chars)`)
+		assert.ok(step.detail.endsWith('…'), 'a clipped detail says so')
+		assert.strictEqual(step.elapsedMs, 0, 'no recorded start means the step began now')
+	})
+})

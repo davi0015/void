@@ -32,6 +32,7 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 	params: {
 		alias: { description: `A short name for this child, unique among the children you spawn, e.g. "tester" or "reviewer". At most ${ALIAS_MAX_CHARS} characters.` },
 		task: { description: 'The complete instruction for the child. It is the only thing the child receives, so make it self-contained: the goal, the files or commands to start from, and exactly what to report back.' },
+		model: { description: 'Optional. The model to run this child on, as "provider/model" (e.g. "anthropic/claude-sonnet-4"). Omit to run on your own model. An unavailable model is refused, and the error lists the models that exist.' },
 	},
 	// Delegating needs no approval: the child's own tool calls are gated by its own
 	// permission mode, which is yours (section 5 of the design). Asking the user to approve
@@ -47,10 +48,11 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 		if (!task.trim()) {
 			throw new Error('task must be the instruction for the child to carry out. The child starts with an empty context, so it receives nothing else.')
 		}
-		return { alias, task }
+		const model = typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : null
+		return { alias, task, model }
 	},
 
-	callTool: async ({ alias, task }, ctx, threadId, toolCallId) => {
+	callTool: async ({ alias, task, model }, ctx, threadId, toolCallId) => {
 		// Resolved here rather than injected into `ToolCtx` because the delegation
 		// service needs the chat service, and `ToolCtx` is assembled by the tools
 		// service that the chat service is itself built with. `common/delegationService.ts`
@@ -60,7 +62,7 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 		// Creation happens synchronously inside this call and throws when the child
 		// must not exist, which `_runToolCall` turns into an ordinary tool error the
 		// model can read and correct.
-		const { childThreadId, result } = delegationService.startSubagent({ parentThreadId: threadId, toolCallId, alias, task })
+		const { childThreadId, result } = delegationService.startSubagent({ parentThreadId: threadId, toolCallId, alias, task, model: model ?? undefined })
 
 		// Deliberately not awaited, and no `interruptTool`: stopping this turn must not stop
 		// the child. The run records its own outcome on the thread when it settles, which is
@@ -71,8 +73,8 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 		return { result: { childThreadId, alias, status: 'running' as const } }
 	},
 
-	stringOfResult: ({ alias }, result) =>
-		`Started a subagent named "${alias}" (id ${result.childThreadId}). It runs in its own thread with a fresh context, beside this conversation.\nCall collect_subagent with "${result.childThreadId}" (or "${alias}") when you need its report; list_children shows its status; cancel_subagent stops it if the work is no longer needed.`,
+	stringOfResult: ({ alias, model }, result) =>
+		`Started a subagent named "${alias}" (id ${result.childThreadId})${model ? ` on ${model}` : ''}. It runs in its own thread with a fresh context, beside this conversation.\nCall collect_subagent with "${result.childThreadId}" (or "${alias}") when you need its report; list_children shows its status; cancel_subagent stops it if the work is no longer needed.`,
 
 	title: { done: 'Delegated', proposed: 'Delegate task', running: 'Starting subagent' },
 }
