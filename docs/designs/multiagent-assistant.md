@@ -716,9 +716,16 @@ Almost nothing changes, and that is the point of `interruptTool`.
 
 ### 3. Who wakes the parent
 
-Nothing does. A child that settles while the parent is idle does not start a turn — that
-would spend the user's tokens on work nobody asked for at that moment, and it is how a
-fan-out turns into a conversation with itself.
+**Superseded by [wake rules](./wake-rules.md), shipped in #203.** In M3 nothing did: a child
+that settled while the parent was idle updated state and started no turn, because a report
+nobody asked for spends the user's tokens and turns a fan-out into a conversation with
+itself. That remains the behaviour when no rule is armed, and it is right for a single
+delegation.
+
+It was wrong for a pipeline, where a stage boundary has no user message to trigger it. A
+manager can now declare what it is waiting for with `wake`, and the harness starts one turn
+when that becomes true. The paragraphs below describe the M3 behaviour that still applies
+with no rule armed.
 
 Instead the *next* turn knows. The volatile context gains one line per child of the current
 thread: alias, status, and — for a settled one — whether its report has been collected

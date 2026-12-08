@@ -1,5 +1,10 @@
 # Wake rules: telling a manager its children have settled
 
+**Shipped** (#203). The rule semantics are `common/wakeRules.ts`, the three tools are
+`browser/tools/wake.tool.ts`, and the coordinator — batch window, delivery, budget, expiry — is in
+`chatThreadService.ts`. §3 of the multiagent design now points here instead of claiming that
+nothing wakes the parent.
+
 M3 made children asynchronous and left no one to wake the parent. That was deliberate —
 [§3 of the multiagent design](./multiagent-assistant.md#3-who-wakes-the-parent) records it as
 "nothing does" — and it is right for a single delegation: a report that arrives while the user is
@@ -100,10 +105,10 @@ child-c: done
 **It is a user-role message.** That is the least-costly representation that survives everything
 else: it persists, it replays, an older build reads it as an ordinary user message rather than
 choking on an unknown role, and the model already knows how to answer a user turn. The cost is
-that a plain transcript shows it as if the user had typed it. The UI renders a user message whose
-text begins with `<wake` as a **Wake** divider (rule ids, statuses) instead of a user bubble —
-presentation only, no schema change. A dedicated message role is a storage change and is not worth
-one here.
+that a plain transcript shows it as if the user had typed it. A **Wake** divider (rule ids,
+statuses, no user bubble) is the intended presentation and is not built yet; the text is
+recognisable through `isWakeMessage`, so the rendering is a presentation change only. A dedicated
+message role is a storage change and is not worth one here.
 
 ## Standby
 
@@ -117,7 +122,7 @@ The three states, derived rather than stored:
 | state | condition | what the row shows |
 |---|---|---|
 | running | `streamState[threadId].isRunning !== undefined` | the existing live status |
-| standby | not running, at least one armed rule | "Standby — 2 rules", expanding to the rules and their watched children |
+| standby | not running, at least one armed rule | a yellow dot whose tooltip names the rules and their children; expanding it into the row is not built |
 | idle | not running, no armed rule | nothing |
 
 The volatile context gains a `<wakes>` block listing armed rules, so the model also knows it is on
