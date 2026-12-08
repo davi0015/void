@@ -2674,7 +2674,9 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		// scroll event compares against it rather than a pre-compensation value.
 		lastScrollTopRef.current = scrollEl.scrollTop
 		lastObservedScrollTopRef.current = scrollEl.scrollTop
-		captureAnchor(scrollEl)
+		// The anchor is only read while the reader is off the bottom; capturing it
+		// while pinned is a forced layout per token for a value nothing reads.
+		if (!isAtBottomRef.current) captureAnchor(scrollEl)
 	}, [mountStart, totalCount, isActive, scrollContainerRef, getContentHeight, captureAnchor])
 
 	// Fill check: runs AFTER paint as a useEffect so its setMountStart
@@ -2760,7 +2762,7 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 					}
 				}
 			}
-			captureAnchor(scrollEl)
+			if (!isAtBottomRef.current) captureAnchor(scrollEl)
 		})
 		contentRo.observe(contentEl)
 
@@ -2782,7 +2784,7 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 				lastScrollTopRef.current = scrollEl.scrollTop
 				lastObservedScrollTopRef.current = scrollEl.scrollTop
 			}
-			captureAnchor(scrollEl)
+			if (!isAtBottomRef.current) captureAnchor(scrollEl)
 		})
 		scrollRo.observe(scrollEl)
 
@@ -2957,7 +2959,12 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 			const distance = el.scrollHeight - el.clientHeight - currScrollTopSync
 			if (distance < 4) isAtBottomRef.current = true
 			else if (currScrollTopSync < prevObservedSync) isAtBottomRef.current = false
-			captureAnchor(el)
+			// One probe per scroll, and only when the value is used. captureAnchor
+			// reads elementFromPoint, every ancestor's computed style and the rects of
+			// the content's children — a forced layout, which the console reports as
+			// '[Violation] Forced reflow while executing JavaScript took 43-117ms'
+			// while a long answer streams.
+			if (!isAtBottomRef.current) captureAnchor(el)
 
 			cancelAnimationFrame(rafId)
 			rafId = requestAnimationFrame(() => {
