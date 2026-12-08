@@ -9,11 +9,12 @@ Labels are the session's: **P0** blocks the manager role, **P1** is a significan
 **P2** is later. The status column is **this checkout's** (`v1.7.1`, `1cf3da0b`), not the build the
 session probed, and each row names the code or the scenario that decides it.
 
-**The short answer.** All five P0 items ship here: M2 built delegation, M3 (#191) made children
-asynchronous, and #186 fixed the terminal id. Nothing in P1 or P2 ships as specified — P1-6 is the
-closest, and its message still reports the configured timeout instead of the elapsed one. The two
-addenda the same session appended are reproduced below with their evidence: one is a measurement of
-the background-command contract, the other six are agent-facing message and parameter defects.
+**Status: superseded.** This file records what the orchestrator session asked for on 2026-12-04 and
+what was missing then. Every P1 item has since shipped — the terminal contract (#202), and the peek,
+per-child model, wake rules and standby (#203) — and the addenda's defects were fixed in #201 and
+those branches. The body below is the snapshot as it was written, including its "absent" rows; the
+contracts that exist now are in [wake rules](designs/wake-rules.md), [the terminal command
+contract](designs/terminal-command-contract.md) and [M3.5/M4](designs/multiagent-assistant.md).
 
 ## P0 — all five ship here
 
