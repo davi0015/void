@@ -59,7 +59,7 @@ import { RawMCPToolCall } from '../common/mcpServiceTypes.js';
 import { shouldAutoApprove } from '../common/terminalAutoApprove.js';
 import { IMainProcessService } from '../../../../platform/ipc/common/mainProcessService.js';
 import { IChannel } from '../../../../base/parts/ipc/common/ipc.js';
-import { decodeLog, foldRecords, THREAD_STORE_FORMAT_LOG } from '../common/threadLog.js';
+import { decodeLogAsync, foldRecords, parseWithReviver, THREAD_STORE_FORMAT_LOG } from '../common/threadLog.js';
 import { THREAD_STORE_CHANNEL_NAME, ThreadStoreAppendParams, ThreadStoreReadResult, ThreadStoreTruncateParams, ThreadStoreWriteParams } from '../common/threadStoreTypes.js';
 
 
@@ -1263,7 +1263,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	private _convertThreadDataFromStorage(threadsStr: string): ChatThreads {
-		return JSON.parse(threadsStr, ChatThreadService._storageReviver);
+		return parseWithReviver<ChatThreads>(threadsStr, ChatThreadService._storageReviver);
 	}
 
 	private _readAllThreads(): ChatThreads | null {
@@ -1722,7 +1722,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const metadataRaw = this._storageService.get(THREAD_KEY_PREFIX + threadId, StorageScope.APPLICATION)
 		if (!metadataRaw) return undefined
 
-		const metadataParsed = JSON.parse(metadataRaw, ChatThreadService._storageReviver) as any
+		const metadataParsed = parseWithReviver<any>(metadataRaw, ChatThreadService._storageReviver)
 		ChatThreadService._dropLegacyThreadFields(metadataParsed)
 		ChatThreadService._dropStoredCodespanFailures(metadataParsed)
 
@@ -1767,7 +1767,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		// Read metadata + usage
 		const usageRaw = this._storageService.get(USAGE_KEY_PREFIX + threadId, StorageScope.APPLICATION)
-		const usageParsed = usageRaw ? JSON.parse(usageRaw, ChatThreadService._storageReviver) as any : {}
+		const usageParsed = usageRaw ? parseWithReviver<any>(usageRaw, ChatThreadService._storageReviver) : {}
 
 		if (!loadMessages) {
 			// Metadata-only load — skip message reading and migration.
@@ -1780,7 +1780,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				for (let i = 0; i < 5; i++) {
 					const msgRaw = this._storageService.get(MESSAGE_KEY_PREFIX + threadId + '.' + i, StorageScope.APPLICATION)
 					if (msgRaw === undefined) continue
-					const msg = JSON.parse(msgRaw, ChatThreadService._storageReviver) as any
+					const msg = parseWithReviver<any>(msgRaw, ChatThreadService._storageReviver)
 					if (msg.role === 'user' && msg.displayContent) {
 						title = msg.displayContent
 						break
@@ -1824,7 +1824,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				continue
 			}
 			lastIdx = i
-			const msg = JSON.parse(msgRaw, ChatThreadService._storageReviver) as any
+			const msg = parseWithReviver<any>(msgRaw, ChatThreadService._storageReviver)
 			if (msg.role === 'checkpoint') {
 				if (oldCompactionBoundaryIdx !== undefined && i < oldCompactionBoundaryIdx) droppedBeforeBoundary++
 				continue // discard old checkpoint data
@@ -1958,7 +1958,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Parsed here, with the reviver: a message's URIs are stored as plain JSON and only
 		// become `URI` instances where they are revived. The main process cannot do it —
 		// IPC strips the prototype again on the way over — so the store hands over text.
-		const decoded = decodeLog<ChatMessage>(read.text, ChatThreadService._storageReviver)
+		// Async: a multi-megabyte log must not block the window (an inbound external
+		// message to an unloaded thread waits on this decode).
+		const decoded = await decodeLogAsync<ChatMessage>(read.text, ChatThreadService._storageReviver)
 		const folded = foldRecords(decoded.records)
 
 		if (folded.gapIndices.length > 0) {

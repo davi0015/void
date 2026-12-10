@@ -5,7 +5,7 @@
 
 import assert from 'assert';
 import { URI } from '../../../../../base/common/uri.js';
-import { compactRecords, decodeLog, encodeRecord, foldRecords, LogRecord, threadMessageLogFile, truncateFrom } from '../threadLog.js';
+import { compactRecords, decodeLog, decodeLogAsync, encodeRecord, foldRecords, LogRecord, parseWithReviver, threadMessageLogFile, truncateFrom } from '../threadLog.js';
 
 // The arithmetic of the message log: one line per record, fold by index, and a
 // truncation that cannot lose a superseded message.
@@ -122,5 +122,56 @@ suite('ThreadLog', () => {
 	test('the log sits inside the thread\'s store directory', () => {
 		const threadDir = URI.file('/home/me/globalStorage/void/threads/t1');
 		assert.strictEqual(threadMessageLogFile(threadDir).path, `${threadDir.path}/messages.jsonl`);
+	});
+
+	test('the reviver is applied by a post-parse walk, equally at any nesting depth', () => {
+		// The parser itself is never given the reviver (that is what made a 17 MB log
+		// a 20-second freeze); the walk must still revive the `$mid` URI objects it
+		// finds — directly, inside arrays, and deeper inside message params.
+		const uri = URI.file('/tmp/revive-target.ts');
+		type UriMsg = { role: string, displayContent: string, nested?: unknown }
+		const record: LogRecord<UriMsg> = {
+			i: 0,
+			m: {
+				role: 'user', displayContent: 'x',
+				nested: { uris: [uri, { deeper: { uri } }] },
+			},
+		}
+		const text = encodeRecord(record);
+		const reviver = (_key: string, value: unknown) => {
+			if (value && typeof value === 'object' && (value as { $mid?: unknown }).$mid === 1) return URI.from(value as Parameters<typeof URI.from>[0]);
+			return value;
+		}
+
+		const decoded = decodeLog<UriMsg>(text, reviver);
+		const nested = decoded.records[0].m.nested as { uris: unknown[] }
+		assert.ok(nested.uris[0] instanceof URI, 'direct array element revived');
+		assert.ok((nested.uris[1] as { deeper: { uri: unknown } }).deeper.uri instanceof URI, 'nested object revived');
+		assert.strictEqual((nested.uris[1] as { deeper: { uri: URI } }).deeper.uri.path, uri.path);
+
+		// parseWithReviver is the same contract, for the key-backed paths
+		const direct = parseWithReviver<UriMsg>(JSON.stringify(record.m), reviver);
+		assert.ok((direct.nested as { uris: unknown[] }).uris[0] instanceof URI);
+	});
+
+	test('decodeLogAsync matches decodeLog, reviver included', async () => {
+		// The inbound-external-message path awaits the async decode; if it ever
+		// diverged from the synchronous contract the thread would load subtly wrong.
+		const uri = URI.file('/tmp/async-target.ts');
+		type UriMsg = { role: string, content: string, uri?: unknown }
+		const lines = Array.from({ length: 600 }, (_, i) =>
+			encodeRecord<UriMsg>({ i, m: { role: 'user', content: `m${i}`, uri: i === 300 ? uri : undefined } }))
+		const text = lines.join('') + 'not-json\n'
+		const reviver = (_key: string, value: unknown) => {
+			if (value && typeof value === 'object' && (value as { $mid?: unknown }).$mid === 1) return URI.from(value as Parameters<typeof URI.from>[0]);
+			return value;
+		}
+
+		const sync = decodeLog<UriMsg>(text, reviver);
+		const async_ = await decodeLogAsync<UriMsg>(text, reviver);
+		assert.strictEqual(async_.records.length, 601);
+		assert.strictEqual(async_.malformedLines, 1);
+		assert.deepStrictEqual(async_.records.map(r => r.i), sync.records.map(r => r.i));
+		assert.ok(async_.records[300].m.uri instanceof URI, 'URI revived across a chunk boundary');
 	});
 });
