@@ -94,4 +94,46 @@ describe('skills', () => {
 			)
 		})
 	})
+	test('a compaction rebuilds the frozen instructions, so a skill added since the first send lands', async (t) => {
+		await h.withScenario('skills/compaction-refreeze', async (s) => {
+			seedSkills(s.dirs.workspacePath)
+			await h.ensureModelSelection(s.page)
+			await h.stubLLM(s.page, 'ok')
+
+			// Enough history for a compaction to have something to summarise.
+			await h.seedTestThread(s.page, 8)
+			await s.page.evaluate(async () => {
+				const svc = globalThis.__voidChatThreadService
+				await svc.addUserMessageAndStreamResponse({ userMessage: 'freeze the prompt', threadId: svc.state.currentThreadId })
+			})
+			await h.waitForRunEnd(s.page)
+
+			// Written after the freeze: only a re-freeze can bring it into the prompt.
+			writeFileSync(join(s.dirs.workspacePath, '.void', 'skills', 'late-skill.md'), skillFile('name: late-skill\ndescription: Added after the first send'))
+
+			const frozenOf = () => s.page.evaluate(() => {
+				const svc = globalThis.__voidChatThreadService
+				return svc.state.allThreads[svc.state.currentThreadId].frozenAiInstructions ?? null
+			})
+
+			const before = await frozenOf()
+			assert.ok(before, 'fixture: the thread froze its instructions on the first send')
+			// Control: the frozen-prompt contract is what the fix does not change.
+			assert.ok(!before.includes('late-skill'), 'a skill added after the first send must not be in the frozen prompt by itself')
+
+			const outcome = await s.page.evaluate(async () => {
+				const svc = globalThis.__voidChatThreadService
+				return JSON.parse(JSON.stringify(await svc.compactCurrentThread({ compactPercent: 50 }) ?? null))
+			})
+			t.diagnostic(`compaction ${JSON.stringify(outcome)}`)
+
+			const after = await frozenOf()
+			assert.ok(after, 'fixture: the thread still has frozen instructions')
+			h.assertPersistence(
+				`a compaction must rebuild the frozen zone (late-skill present: ${(after ?? '').includes('late-skill')}, outcome ${JSON.stringify(outcome)})`,
+				(after ?? '').includes('- late-skill:'),
+				{ subject: true },
+			)
+		})
+	})
 })
