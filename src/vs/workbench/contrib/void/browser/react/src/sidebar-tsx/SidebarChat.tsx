@@ -8,7 +8,7 @@ import { flushSync } from 'react-dom';
 
 
 
-import { useAccessor, useChatThreadsState, useChatThread, useCurrentWorkspaceUri, useChatThreadsStreamState, useStreamRunningState, useSettingsState, useActiveURI, useCommandBarState, useChatThreadLatestUsage, useChatThreadCumulativeUsage, useChatThreadCompaction, useAnyThreadRunning, useSemanticIndexState, useQueuedMessages } from '../util/services.js';
+import { useAccessor, useChatThreadsState, useChatThread, useCurrentWorkspaceUri, useChatThreadsStreamState, useStreamRunningState, useSettingsState, useActiveURI, useCommandBarState, useChatThreadLatestUsage, useChatThreadCumulativeUsage, useChatThreadCompaction, useAnyThreadRunning, useSemanticIndexState, useQueuedMessages, useWakeRuleCounts } from '../util/services.js';
 
 import { ChatMarkdownRender, ChatMessageLocation } from '../markdown/ChatMarkdownRender.js';
 import { URI } from '../../../../../../../base/common/uri.js';
@@ -3394,6 +3394,46 @@ const StreamingBubble = React.memo(({ threadId, streamingChatIdx, threadIsReadOn
 })
 
 
+// A thread with wake rules armed and nothing running is on standby: not finished, but
+// waiting on the children it named, and a turn will start by itself when they settle.
+// The tab dot already says so; the pane did not, and that is where the user looks when
+// deciding whether the agent is done. Derived from the rule store rather than stored, so
+// a fired or cancelled rule clears it without a turn.
+const StandbyBanner = ({ threadId }: { threadId: string }) => {
+	const accessor = useAccessor()
+	const chatThreadsService = accessor.get('IChatThreadService')
+	const wakeRuleCounts = useWakeRuleCounts()
+	const isRunning = useStreamRunningState(threadId)
+	const count = wakeRuleCounts[threadId] ?? 0
+	// `idle` is a state the service leaves behind after a run ("just decorative"), so the
+	// standby test is "not actively running", not "isRunning is undefined".
+	const activelyRunning = isRunning !== undefined && isRunning !== 'idle'
+	if (count === 0 || activelyRunning) return null
+
+	const rules = chatThreadsService.listWakeRules(threadId)
+	const summary = rules
+		.map(rule => `${rule.wakeId}: ${rule.mode} of ${rule.watching.map(child => child.alias || child.childThreadId).join(', ')}`)
+		.join(' · ')
+	const nextDeadline = rules
+		.map(rule => rule.deadlineAt)
+		.filter((at): at is number => typeof at === 'number')
+		.sort((a, b) => a - b)[0]
+
+	return <div
+		data-void-standby={threadId}
+		className='flex items-center gap-1.5 text-xs text-yellow-600 dark:text-yellow-400 bg-yellow-500/10 px-3 py-1.5 mx-2 mb-1 rounded select-none'
+		data-tooltip-id='void-tooltip'
+		data-tooltip-content={`On standby. A turn starts by itself when these settle — ${summary}`}
+		data-tooltip-place='bottom'
+	>
+		<span className='size-1.5 rounded-full bg-yellow-500 shrink-0' />
+		<span className='truncate'>
+			On standby — waiting on {count} wake rule{count === 1 ? '' : 's'}
+			{nextDeadline ? ` (deadline in ${Math.max(0, Math.round((nextDeadline - Date.now()) / 60000))}m)` : ''}
+		</span>
+	</div>
+}
+
 const useRulesOutdated = (threadId: string, lastAppliedRules: string | undefined) => {
 	const accessor = useAccessor()
 	const convertToLLMMessageService = accessor.get('IConvertToLLMMessageService')
@@ -4147,6 +4187,9 @@ export const SidebarChat = () => {
 		/>
 	) : null
 
+	// Armed wake rules and nothing running: the thread is waiting, not finished.
+	const standbyBanner = currentThread ? <StandbyBanner threadId={currentThread.id} /> : null
+
 	const threadPageContent = <div
 		ref={sidebarRef}
 		className='w-full h-full flex flex-col overflow-hidden'
@@ -4162,6 +4205,11 @@ export const SidebarChat = () => {
 		{childThreadBanner && (
 			<ErrorBoundary>
 				{childThreadBanner}
+			</ErrorBoundary>
+		)}
+		{standbyBanner && (
+			<ErrorBoundary>
+				{standbyBanner}
 			</ErrorBoundary>
 		)}
 		<ErrorBoundary>

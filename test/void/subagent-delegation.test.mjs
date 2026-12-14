@@ -1066,6 +1066,17 @@ describe('subagent delegation', () => {
 				globalThis.__voidChatThreadService._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' })
 			}, parent.id)
 
+			// The pane says so: armed, not running, not finished. This is the state the user
+			// asks about ("is it done?"), and the tab dot alone was not where they look.
+			const standby = await waitFor(async () => s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-standby]')
+				return el ? (el.textContent ?? '').trim() : null
+			}), { tries: 100, ms: 100 })
+			t.diagnostic(`standby banner: ${JSON.stringify(standby)}`)
+			assert.ok(standby, 'the thread is on standby but the pane does not say so')
+			assert.match(standby, /On standby/)
+			assert.match(standby, /1 wake rule/)
+
 			const wakeTurn = await waitFor(async () => {
 				const texts = await s.page.evaluate((threadId) => globalThis.__voidChatThreadService.state.allThreads[threadId].messages
 					.filter(m => m.role === 'user')
@@ -1084,6 +1095,10 @@ describe('subagent delegation', () => {
 			const wakeTurns = await s.page.evaluate((threadId) => globalThis.__voidChatThreadService.state.allThreads[threadId].messages
 				.filter(m => m.role === 'user' && (m.displayContent ?? m.content ?? '').includes('<wake rule="ab"')).length, parent.id)
 			assert.equal(wakeTurns, 1, `the rule started ${wakeTurns} turns; it must fire once`)
+
+			// Fired once: the rule is spent, so the banner must not linger.
+			const standbyGone = await waitFor(async () => s.page.evaluate(() => !document.querySelector('[data-void-standby]')), { tries: 100, ms: 100 })
+			assert.ok(standbyGone, 'the standby banner survived the wake turn')
 		})
 	})
 
