@@ -99,6 +99,7 @@ Bindings can also be created from the editor side, two ways. Explicit: the "Mirr
   - A message in a Slack thread with an existing binding → that Void thread.
   - A new Slack thread, a `/void` slash command, or a first DM → `newThread` creates a Void thread in the workspace the channel is bound to (`workspaceUriOfChannelId` config on the proxy). One channel = one workspace; explicit, no guessing.
   - If the target Void thread is already running, inbound messages go through `queueUserMessage` — that mechanism already exists in `IChatThreadService` and is exactly right for this. Otherwise `addUserMessageAndStreamResponse` starts the turn.
+  - **Only a thread the user can see is eligible.** A child thread (any thread with a `parentThreadId`) is a subagent's working context: it is never mirrored, never bound, and a remembered binding that names one is dropped rather than re-adopted on the next reconnect. Without that rule every subagent run minted its own external conversation and posted the child's narration into it (#210).
 
 ## Redaction: what gets forwarded
 
