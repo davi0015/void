@@ -10,6 +10,8 @@ import { IEditorService } from '../../../services/editor/common/editorService.js
 import { ChatMessage, CompactionInfo } from '../common/chatThreadServiceTypes.js';
 import { getIsReasoningEnabledState, getReservedOutputTokenSpace, getModelCapabilities } from '../common/modelCapabilities.js';
 import { snapToLegalBoundary } from '../common/compactionBoundary.js';
+import { formatSkillsIndex } from '../common/skills.js';
+import { discoverSkills } from './tools/skillDiscovery.js';
 import { reParsedToolXMLString, chat_systemMessage, chat_volatileContext, type VolatileSubagent } from '../common/prompt/prompts.js';
 import { scratchRootUri } from '../common/scratchPad.js';
 import { availableTools } from './tools/toolRegistry.js';
@@ -1145,81 +1147,15 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 		}
 	}
 
-	// Scan workspace .void/skills/ and global ~/.void/skills/ for skill files.
-	// Supports both <name>/SKILL.md (directory) and <name>.md (flat file).
-	// Returns a compact index string injected into aiInstructions so it gets
-	// frozen on first send (prefix cache stability). Returns empty string if no
-	// skills found.
+	// The AVAILABLE SKILLS block, discovered through the same module `load_skill`
+	// resolves with, so the advertised names and the loadable names are one list.
+	// Appended to `aiInstructions`, which the thread freezes on its first send.
 	private async _getSkillsIndex(): Promise<string> {
-		const descriptionOfSkillName: Map<string, string> = new Map()
-		const seenNames = new Set<string>()
-
-		const scanDir = async (skillsDirUri: URI) => {
-			let stat
-			try {
-				if (!(await this.fileService.exists(skillsDirUri))) return
-				stat = await this.fileService.resolve(skillsDirUri)
-			} catch { return }
-			if (!stat.children) return
-
-			for (const child of stat.children) {
-				let name: string | null = null
-				let description: string | null = null
-
-				if (child.isDirectory) {
-					// <name>/SKILL.md
-					const skillFileUri = URI.joinPath(child.resource, 'SKILL.md')
-					try {
-						if (!(await this.fileService.exists(skillFileUri))) continue
-						const content = (await this.fileService.readFile(skillFileUri)).value.toString()
-						const parsed = this._parseSkillFrontmatter(content)
-						name = parsed.name ?? child.name
-						description = parsed.description ?? ''
-					} catch { continue }
-				} else if (child.name.endsWith('.md')) {
-					// <name>.md
-					try {
-						const content = (await this.fileService.readFile(child.resource)).value.toString()
-						const parsed = this._parseSkillFrontmatter(content)
-						name = parsed.name ?? child.name.replace(/\.md$/, '')
-						description = parsed.description ?? ''
-					} catch { continue }
-				}
-
-				if (name && !seenNames.has(name)) {
-					seenNames.add(name)
-					descriptionOfSkillName.set(name, description ?? '')
-				}
-			}
-		}
-
-		// Workspace skills first (take precedence on name collision)
-		for (const folder of this.workspaceContextService.getWorkspace().folders) {
-			await scanDir(URI.joinPath(folder.uri, '.void', 'skills'))
-		}
-		// Global skills
-		try {
-			const userHome = await this.pathService.userHome()
-			await scanDir(URI.joinPath(userHome, '.void', 'skills'))
-		} catch { /* home dir not available */ }
-
-		if (descriptionOfSkillName.size === 0) return ''
-
-		return `AVAILABLE SKILLS (call the load_skill tool with the skill name to load full instructions — do not use read_file to read skill files directly):\n${Array.from(descriptionOfSkillName.entries()).map(([name, desc]) => `- ${name}${desc ? ': ' + desc : ''}`).join('\n')}`
-	}
-
-	// Parse YAML frontmatter from a skill file. Returns name and description
-	// if present, otherwise null for both.
-	private _parseSkillFrontmatter(content: string): { name: string | null, description: string | null } {
-		const fmMatch = content.match(/^---\s*\n([\s\S]*?)\n---\s*\n/)
-		if (!fmMatch) return { name: null, description: null }
-		const frontmatter = fmMatch[1]
-		const nameMatch = frontmatter.match(/^name:\s*(.+)$/m)
-		const descMatch = frontmatter.match(/^description:\s*(.+)$/m)
-		return {
-			name: nameMatch ? nameMatch[1].trim() : null,
-			description: descMatch ? descMatch[1].trim() : null,
-		}
+		const workspaceFolderUris = this.workspaceContextService.getWorkspace().folders.map(folder => folder.uri)
+		let userHomeUri
+		try { userHomeUri = await this.pathService.userHome() } catch { userHomeUri = undefined }
+		const skills = await discoverSkills({ workspaceFolderUris, userHomeUri }, this.fileService)
+		return formatSkillsIndex(skills)
 	}
 
 	// Async combined-instructions getter used by the chat flow. Reads `.voidrules`
@@ -1256,12 +1192,18 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 	// `lastAppliedRules` snapshot and mark a user message with `rulesChangedBefore`
 	// when content differs. Purely a UI affordance — the rule content reaches the
 	// LLM via the system message in `prepareLLMChatMessages` regardless.
+	// Compared against the thread's `lastAppliedRules` to mark a message with the
+	// "rules changed" indicator. The skills index belongs in the comparison: adding
+	// or removing a skill changes the frozen instructions exactly the way editing
+	// `.voidrules` does, and it used to produce no indicator at all.
 	getCurrentVoidRulesContent: IConvertToLLMMessageService['getCurrentVoidRulesContent'] = async () => {
 		const parts: string[] = []
 		const voidRules = await this._getVoidRulesFileContentsFromDisk()
 		const folderRules = await this._getRulesPathsContents()
+		const skillsIndex = await this._getSkillsIndex()
 		if (voidRules) parts.push(voidRules)
 		if (folderRules) parts.push(folderRules)
+		if (skillsIndex) parts.push(skillsIndex)
 		return parts.join('\n\n')
 	}
 

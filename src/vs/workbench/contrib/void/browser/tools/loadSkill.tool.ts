@@ -1,5 +1,6 @@
-import { URI } from '../../../../../base/common/uri.js'
 import { RawToolParamsObj } from '../../common/sendLLMMessageTypes.js'
+import { skillBodyOf } from '../../common/skills.js'
+import { findSkillByName } from './skillDiscovery.js'
 import { ToolDefinitionCore, ToolCtx } from './toolTypes.js'
 import { validateStr } from './toolHelpers.js'
 
@@ -18,29 +19,20 @@ export const loadSkillToolCore: ToolDefinitionCore<'load_skill'> = {
 	},
 
 	callTool: async ({ skillName }, ctx) => {
-		// Strip frontmatter and return body
-		const stripFrontmatter = (content: string) => {
-			const bodyMatch = content.match(/^---\s*\n[\s\S]*?\n---\s*\n([\s\S]*)$/)
-			return (bodyMatch ? bodyMatch[1] : content).trim()
-		}
-		// Try each candidate path: workspace .void/skills/ then global ~/.void/skills/
-		// Supports both <name>/SKILL.md (directory) and <name>.md (flat file)
-		const candidateUris: URI[] = []
-		for (const folder of ctx.workspaceContextService.getWorkspace().folders) {
-			candidateUris.push(URI.joinPath(folder.uri, '.void', 'skills', skillName, 'SKILL.md'))
-			candidateUris.push(URI.joinPath(folder.uri, '.void', 'skills', `${skillName}.md`))
-		}
-		const userHome = await ctx.pathService.userHome()
-		candidateUris.push(URI.joinPath(userHome, '.void', 'skills', skillName, 'SKILL.md'))
-		candidateUris.push(URI.joinPath(userHome, '.void', 'skills', `${skillName}.md`))
+		// Resolved by the name the index advertises, through the same discovery the
+		// index uses. This used to build a path from the requested name, so a bundle
+		// whose frontmatter name differed from its directory — or a frontmatter value
+		// that still carried its YAML quotes — was listed in the prompt and "not found"
+		// when the agent asked for it.
+		const found = await findSkillByName(skillName, {
+			workspaceFolderUris: ctx.workspaceContextService.getWorkspace().folders.map(folder => folder.uri),
+			userHomeUri: await ctx.pathService.userHome(),
+		}, ctx.fileService)
 
-		for (const uri of candidateUris) {
-			if (await ctx.fileService.exists(uri)) {
-				const content = (await ctx.fileService.readFile(uri)).value.toString()
-				return { result: { content: stripFrontmatter(content) } }
-			}
-		}
-		return { result: { content: `Skill "${skillName}" not found. Check the AVAILABLE SKILLS section for the correct name.` } }
+		if (!found) return { result: { content: `Skill "${skillName}" not found. Check the AVAILABLE SKILLS section for the correct name.` } }
+
+		const content = (await ctx.fileService.readFile(found.uri)).value.toString()
+		return { result: { content: skillBodyOf(content) } }
 	},
 
 	stringOfResult: (_params, result) => {
