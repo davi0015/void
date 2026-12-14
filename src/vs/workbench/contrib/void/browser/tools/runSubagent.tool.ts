@@ -84,6 +84,24 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 		// child outcome — outcomes are values and never reject.
 		result.catch(e => { console.error('[delegation] a child run threw instead of returning an outcome:', e) })
 
+/** The rule a spawn arms on its own, so a turn that ends without one still resumes. */
+const AUTO_WAKE_ID = 'auto'
+
+		// A spawn arms the default wake rule, so a turn that ends without one still resumes
+		// when the child settles. A model can forget to arm one, and then the parent goes
+		// quiet with the work still running: nothing starts the turn that reads the report.
+		// An explicit wake supersedes this rule, and collecting the child expires it, so no
+		// turn is spent on a report the parent is not waiting for.
+		try {
+			const existing = delegationService.listWakeRules(threadId).find(rule => rule.wakeId === AUTO_WAKE_ID)
+			const watched = [...new Set([...(existing ? existing.watching.map(child => child.childThreadId) : []), childThreadId])]
+			if (existing) delegationService.cancelWakeRule(threadId, AUTO_WAKE_ID)
+			delegationService.addWakeRule({ parentThreadId: threadId, watching: watched, mode: 'all', attach: 'reports', wakeId: AUTO_WAKE_ID, bySeconds: null })
+		} catch {
+			// The rule store refused (its cap, or a thread that is gone). The spawn stands and
+			// the volatile block still reports the child, so a delegation never fails on this.
+		}
+
 		return { result: { childThreadId, alias, status: 'running' as const } }
 	},
 

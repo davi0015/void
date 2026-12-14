@@ -1493,4 +1493,40 @@ describe('subagent delegation', () => {
 			await second.close()
 		}
 	})
+
+	test('a spawn arms a wake, so a parent that ended its turn resumes', async (t) => {
+		await h.withScenario('subagent/auto-wake', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: 'solo', task: 'TASK-SOLO', toolId: 'call-auto-spawn' })
+			assert.equal(spawned.rowType, 'success', `spawn failed: ${JSON.stringify(spawned)}`)
+
+			// No wake tool call here: the spawn itself must have left a rule behind, or a
+			// parent that ends its turn goes quiet with the child still running.
+			const rules = await s.page.evaluate((id) => globalThis.__voidChatThreadService.listWakeRules(id)
+				.map(rule => ({ wakeId: rule.wakeId, watching: rule.watching.map(child => child.alias) })), parent.id)
+			t.diagnostic(`rules after spawn: ${JSON.stringify(rules)}`)
+			assert.equal(rules.length, 1, 'a spawn must leave exactly one rule behind')
+			assert.equal(rules[0].wakeId, 'auto', 'the automatic rule must be the one armed')
+			assert.deepEqual(rules[0].watching, ['solo'], 'the rule must watch the spawned child')
+
+			// End the turn the way a real one ends — idle, nothing running — then let the child settle.
+			await s.page.evaluate((threadId) => {
+				globalThis.__voidChatThreadService._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' })
+			}, parent.id)
+			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-SOLO')), 'the child was never held')
+
+			const wakeTurn = await waitFor(async () => {
+				const texts = await s.page.evaluate((threadId) => globalThis.__voidChatThreadService.state.allThreads[threadId].messages
+					.filter(m => m.role === 'user')
+					.map(m => m.displayContent ?? m.content ?? ''), parent.id)
+				return texts.find(text => text.includes('<wake')) ?? null
+			}, { tries: 200, ms: 100 })
+			t.diagnostic(`auto wake turn: ${JSON.stringify(wakeTurn)}`)
+			assert.ok(wakeTurn, 'the child settled and the parent was not woken')
+			assert.match(wakeTurn, /rule="auto"/, 'the wake does not name the automatic rule')
+			assert.match(wakeTurn, /<report>/, 'the wake did not carry the report')
+		})
+	})
 })
