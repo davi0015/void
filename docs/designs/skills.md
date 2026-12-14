@@ -26,7 +26,7 @@ A workspace with 15 skills averaging 500 tokens each would add 7.5k tokens to ev
 | **Skills index** | Always (frozen via `aiInstructions`) | Workspace + global | Compact list of available skills |
 | **Skill content** | On-demand (tool result) | N/A | Full instructions, loaded when relevant |
 
-Skills are layered on top of `aiInstructions` — the index is appended to the same combined string, so it gets frozen on first send and stays byte-identical across turns for prefix cache stability. No new freeze plumbing.
+Skills are layered on top of `aiInstructions` — the index is appended to the same combined string, so it gets frozen on first send and stays byte-identical across turns for prefix cache stability — until the thread compacts, which rebuilds the whole zone (#212) because it discards the prefix anyway. No new freeze plumbing.
 
 ## Architecture
 
@@ -63,6 +63,8 @@ When debugging React components:
 
 If no frontmatter: for directory layout, the directory name is the skill name; for flat file, the filename (without `.md`) is the name. Description is empty if not specified.
 
+**The advertised name is the loadable name.** The name is the frontmatter `name` when present, with matching YAML quotes stripped (`name: "my skill"` is `my skill`), else the directory or file name — and whichever it is, that string is what the index lists *and* what `load_skill` accepts, because both go through one parser and the loader matches the parsed name instead of rebuilding a path from the request (#211). The index is sorted by name, so two scans of one directory produce the same string; that matters because the string is frozen into a thread and re-used for the provider's prefix cache.
+
 ### 2. Skill locations
 
 Two directories, merged into one index:
@@ -85,16 +87,16 @@ Two directories, merged into one index:
 The index flows through the existing `aiInstructions` path. `_getCombinedAIInstructionsAsync()` in `convertToLLMMessageService.ts` (line ~1124) already combines global AI instructions + `.voidrules` + `rulesPaths` into one string. Skills index is appended as a final section:
 
 ```
-AVAILABLE SKILLS (use the load_skill tool to load full instructions when relevant):
+AVAILABLE SKILLS (call the load_skill tool with the skill name to load full instructions — do not use read_file to read skill files directly):
 - react-debugging: Debug React component rendering and state issues
 - git-workflow: Branch/commit/PR conventions for this repo
 - deploy-aws: AWS deployment steps and configuration
 ```
 
-This means the index is automatically:
-- **Frozen on first send** via `frozenAiInstructions` on the thread (`chatThreadService.ts:3992`)
-- **Byte-identical across turns** for prefix cache stability
-- **Re-applied via the same flow** as `.voidrules` when files change (user sees the "rules changed" indicator)
+This means the index shares the frozen zone's behaviour:
+- **Frozen on first send** via `frozenAiInstructions` on the thread (`chatThreadService.ts:3992`), and **rebuilt when the thread compacts** (#212): compaction discards the prefix the freeze exists to protect, so it is the one moment the zone can be re-read for free
+- **Byte-identical across turns** for prefix cache stability, which is why the index is sorted
+- **Signalled, not applied**: the "rules changed" indicator compares this same content (`getCurrentVoidRulesContent`), so adding or removing a skill raises it; the new index itself reaches the thread at its next compaction, or in a new chat
 
 ### 4. `load_skill` tool
 
@@ -110,16 +112,16 @@ Read-only tool (no approval, not in `approvalTypeOfBuiltinToolName`). Available 
 { content: string }  // full skill file body (frontmatter stripped)
 ```
 
-**Implementation:** tries each candidate path in order: workspace `.void/skills/<skill_name>/SKILL.md`, workspace `.void/skills/<skill_name>.md`, global `~/.void/skills/<skill_name>/SKILL.md`, global `~/.void/skills/<skill_name>.md`. Returns the first match (frontmatter stripped). Returns an error string if no match.
+**Implementation:** resolves the requested name through `findSkillByName` (`browser/tools/skillDiscovery.ts`) — workspace `.void/skills` first, then `~/.void/skills`, both the `<name>/SKILL.md` and `<name>.md` layouts, each entry matched by its *parsed* name — and returns the matching file's body with the frontmatter stripped (`skillBodyOf`, `common/skills.ts`). Returns an error string if no match. Matching the parsed name instead of rebuilding a path from it is what makes an advertised name loadable by construction (#211).
 
 **Tool description** (in `prompts.ts`):
 > Loads the full instructions for a named skill. Use this when the current task matches a skill listed in the AVAILABLE SKILLS section of the system prompt. Returns the skill's full content as text. Only load skills that are relevant to the current task — don't load skills you don't need.
 
 ### 5. Discovery
 
-`_getSkillsIndex()` method in `convertToLLMMessageService.ts`, called from `_getCombinedAIInstructionsAsync()`. Scans both `.void/skills/` (per workspace folder) and `~/.void/skills/` via `fileService.resolve` (same pattern as `_getRulesPathsContents` at line ~1030). Parses frontmatter with the existing `_parseMdcFile` pattern. Returns the formatted index string, or empty string if no skills found.
+`_getSkillsIndex()` in `convertToLLMMessageService.ts`, called from `_getCombinedAIInstructionsAsync()` as the final section. `discoverSkills` (`browser/tools/skillDiscovery.ts`) scans each workspace folder's `.void/skills/`, then `~/.void/skills/`, and returns one entry per name with the workspace's winning; an entry that cannot be read is skipped rather than failing the scan. `formatSkillsIndex` (`common/skills.ts`) renders it sorted, or `''` when nothing is found. `getCurrentVoidRulesContent()` includes the same index, which is what makes a skill change visible to the "rules changed" indicator rather than silent.
 
-No file watcher for v1 — skills are read fresh on first send (frozen thereafter), same as `.voidrules`.
+No file watcher for v1 — skills are read fresh on first send, frozen for the thread, and re-read at compaction (#212) along with `.voidrules`, `rulesPaths` and the global instructions.
 
 ## Design decisions
 
@@ -133,18 +135,19 @@ No file watcher for v1 — skills are read fresh on first send (frozen thereafte
 
 - **Workspace overrides global** — follows the same precedence as `.voidrules` (workspace) over `aiInstructions` (global). More specific wins.
 
-## Files to change
+## Files
 
-All within `src/vs/workbench/contrib/void`:
+All within `src/vs/workbench/contrib/void`. This list moved during implementation — the tool got its own file, and the parser and the discovery walk are now shared with `roles`:
 
-| File | Change |
+| File | What |
 |---|---|
-| `common/prompt/prompts.ts` | Add `load_skill` to `builtinTools` (name, description, params) |
-| `common/toolsServiceTypes.ts` | Add `'load_skill'` to `BuiltinToolCallParams` (`{ skillName: string }`) and `BuiltinToolResultType` (`{ content: string }`) |
-| `browser/toolsService.ts` | Add `load_skill` to validateParams, callTool (reads skill file), and stringifier |
-| `browser/convertToLLMMessageService.ts` | Add `_getSkillsIndex()` method (scans workspace + global skill dirs), call from `_getCombinedAIInstructionsAsync()` |
+| `common/skills.ts` | `parseSkillFrontmatter`, `skillNameFromEntry`, `skillBodyOf`, `formatSkillsIndex`, `pickSkillByName` — one parser and one naming rule |
+| `browser/tools/skillDiscovery.ts` | `discoverSkills`, `findSkillByName` — the roots walk (`rootsOf(roots, 'skills')`), shared with `roles` |
+| `browser/tools/loadSkill.tool.ts` | the `load_skill` tool: validates `skill_name`, resolves the parsed name, returns the body |
+| `browser/convertToLLMMessageService.ts` | `_getSkillsIndex()` from `_getCombinedAIInstructionsAsync()`, and the index in `getCurrentVoidRulesContent()` |
+| `common/prompt/prompts.ts` | `load_skill` in `builtinTools` (description and params) |
 
-No changes outside `src/vs/workbench/contrib/void`. No settings UI for v1 — skills are discovered automatically. No file watcher for v1 — frozen on first send, same as `.voidrules`.
+No changes outside `src/vs/workbench/contrib/void`. No settings UI for v1 — skills are discovered automatically. No file watcher for v1 — frozen on first send, rebuilt at compaction, same as `.voidrules`.
 
 ## Risks
 

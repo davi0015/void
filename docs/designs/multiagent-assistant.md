@@ -89,7 +89,7 @@ Anything satisfying only (2) is a speculative abstraction — building the shape
 
 **Deliberately deferred.** These have no standalone justification, and their shape depends on how delegation actually behaves — so building them now means guessing: the result contract and `SubagentOutcome` types, the global concurrency governor, notification aggregation, the child tree UI, and failure-isolation semantics.
 
-**Dropped, not deferred.** Agent definition files, the agent index injected through `aiInstructions`, `attenuateAutoApproveMode`, and budget enforcement. §1, §5 and §8 carry the reasoning; the short version is that the parent writes the role, the child inherits the parent's authority, and spend is cheap enough not to bound.
+**Dropped, not deferred.** Agent definition files, the agent index injected through `aiInstructions`, `attenuateAutoApproveMode`, and budget enforcement. §1, §5 and §8 carry the reasoning; the short version is that the parent writes the task, the child inherits the parent's authority, and spend is cheap enough not to bound. Roles arrived later and are not definition files — the catalogue that §3 describes lists what `run_subagent` accepts, not who the agents are. §1 says why, and [`roles.md`](./roles.md) is their spec.
 
 If the preparatory work lands, Milestone 2 stops being "build child threads and the storage they need" and becomes "build child threads on substrate that already handles N."
 
@@ -111,7 +111,7 @@ Delegation is assembled from primitives that already exist. This table is load-b
 | `QueuedMessage` / `queueUserMessage` (`:395`, `:529`) | parent→child steering | reuse as-is |
 | `latestUsage` / `cumulativeUsageThisThread` (`:154`, `:162`) | cost rollup | + child→parent aggregation |
 | `workspaceUri` scoping / `isThreadReadOnly` (`:209`, `:357`) | child workspace scope | inherit from parent |
-| `frozenAiInstructions` (`:196`) | child system-prompt stability | inherit unchanged — there is no definition body to append (§1) |
+| `frozenAiInstructions` (`:196`) | child system-prompt stability | inherit unchanged; the persona is read per request from the child's `roleName`, which it inherits from its parent unless the spawn names a role ([`roles.md`](./roles.md)) |
 
 ## Architecture
 
@@ -157,10 +157,15 @@ first met the `gather` filter.
 A child runs one rung down: `chatModeOfChildThread` steps the parent's mode to `agent` and
 never above it, so an orchestrator's child can act but cannot delegate again (§5).
 
-**If named roles are ever wanted** — a cheap model for research, a strong one for
-implementation — that is a model-selection concern and can land on top of this without a
-capability system: an optional `model` argument on the spawn call, chosen by the parent.
-It is not in M1 or M2.
+**Roles and routing shipped later, and they do not revive the definition file.** The model
+argument landed with M2's spawn call (#203); #213 added `reasoning_effort` and `role`, and a
+catalogue in the prompt so a parent can read what exists instead of learning it one refusal at
+a time. A role is a persona and nothing else — no tool allowlist, no permission ceiling, no
+model default — so both objections above still hold: it cannot narrow capability, and the
+parent still writes the task. What it does change is the thing a fork could not: the voice the
+child answers in, and therefore how it reads its own work. [`roles.md`](./roles.md) is the
+spec; the catalogue is `formatDelegationOptions` (`common/delegationOptions.ts`), rendered only
+where `run_subagent` exists, because a child one rung down cannot delegate.
 
 ### 2. Child threads
 
@@ -188,7 +193,7 @@ and the most restrictive reading under the cap.
 
 **There is no `kind` field.** An earlier revision had `kind: 'user' | 'child'`, which was wrong twice over: the two values name different axes — `'user'` says whose thread it is, `'child'` says where it sits structurally — and the fact it encoded was already stored. `kind === 'child'` and `parentThreadId !== undefined` are the same statement, so two encodings could disagree, and one natural disagreement exists: a child whose parent was deleted before cascade lands. Deriving makes that state unrepresentable. "Is this a child?" is `parentThreadId !== undefined`, asked in three places — rendering, retention, and `list_children` — and answered the same way in each.
 
-`newThreadObject` (`chatThreadService.ts`) grows an optional `parent` argument. Child creation **inherits** from the parent rather than consulting anything ambient: `workspaceUri` comes from the parent (ambient workspace resolution in a background context is a correctness hazard), `permissionMode` is copied unchanged, the model selection is the parent's, and `frozenAiInstructions` is inherited — **and then has one paragraph appended** (`subagentPreambleOf`, `common/childThreadLinkage.ts`).
+`newThreadObject` (`chatThreadService.ts`) grows an optional `parent` argument. Child creation **inherits** from the parent rather than consulting anything ambient: `workspaceUri` comes from the parent (ambient workspace resolution in a background context is a correctness hazard), `permissionMode` is copied unchanged, the model selection is the parent's, and `frozenAiInstructions` is inherited — **and then has one paragraph appended** (`subagentPreambleOf`, `common/childThreadLinkage.ts`). `roleName` is inherited too, unless the spawn names a role: it is the *name* that travels, not persona text, because the persona is re-read per request (§1, [`roles.md`](./roles.md)).
 
 That paragraph is the one place delegation departs from "the child's system prompt is the parent's", and it is not a role. §1 removed the definition file that would have carried a role; this says who is *reading*. A child is not a second user — its entire output is one message read by an agent that cannot see any of its work — and nothing in the inherited prompt says so. The failure modes of leaving it implicit are quiet and specific: the child writes a plan and stops (the parent reads a plan as a result), or asks a clarifying question (nobody answers, and the question becomes the report), or ends on a tool call and reports nothing. So the framing says all three things — an agent is reading, it sees only your final message, do not ask questions — and asks for a report. It is appended once, at creation or at the child's first freeze, and a continuation does not repeat it.
 
@@ -208,10 +213,13 @@ Three tools: spawn a child, continue one, and recover the list of what exists.
 'run_subagent': {
   alias: string            // a short name the parent chooses, e.g. "tester"
   task: string             // the instruction; self-contained, and it *is* the child's role
+  model?: string           // one of the configured models, as "provider/model"
+  reasoning_effort?: string // one of the levels that model exposes
+  role?: string             // a role name from .void/roles; omitted, the child inherits the parent's
 }
 ```
 
-There is no `agent_name`, because there is no catalogue (§1). The `task` is the role.
+`model`, `reasoning_effort` and `role` are all **refused rather than dropped** when they name something that does not exist, and the refusal lists what does — a parent routing a sweep to a cheap tier at low effort must not get a child that ran at the default effort while the spawn reported success. There is still no `agent_name` and no definition file: `role` names a persona (§1), and the `task` remains the whole instruction. The catalogue of models, levels and roles sits in the prompt wherever the tool exists.
 
 **There is no `wait` parameter.** An earlier revision specified
 `wait: boolean` — `true` blocks, `false` returns a handle — and background
@@ -598,10 +606,10 @@ Bug numbers are canonical across both documents — see [`thread-storage.md` §1
 | **S9** | Loop parameterization — *ships inside S8*, listed separately only to keep this sequence aligned with the numbering used during review. **Deferred with the budget half**: children need a parameterized loop, nothing before them does | Behaviour byte-identical |
 | **S10** | Message store, migration, and bounded residency — message bodies leave the mirrored database; memory scales with active threads; load cost scales with thread size; per-thread lazy migration with a read fallback; **the image migration S5 defers** — the flat `voidImages/` directory attributed to its threads and reclaimed (bugs 1, 2, 3, 10, and the legacy half of 6, 7, 8) | Renderer memory no longer scales with total message count; a 5,000-message thread opens within budget; threads created before the change still open; after a pass over a profile holding flat images, `voidImages/` holds none and every image still renders |
 | **M1** | **Folded into M2.** Was agent definitions and attenuation; both are dropped (§1, §5), and what remained had no consumer before a child exists. Budgets were deferred out of S8 and are now deprioritised entirely (§8) | — |
-| **M2** | Delegation — child threads with parent linkage, `alias` and full inheritance of the parent's context; `run_subagent`; `send_message` and `list_children`, so delegation is iterative and recoverable; depth-1 in `validateParams`; bounded result contract; cost rollup; child rendering with a transcript link. **No roles, no attenuated permissions, and nothing prunes a child** — a child's capability is its parent's and its data is as durable as a user thread's (§1, §2). **Shipped** — see the note below for the five deviations | Design, develop, test and review a feature through children, and the parent's peak context stays below what doing the same work inline needs |
+| **M2** | Delegation — child threads with parent linkage, `alias` and full inheritance of the parent's context; `run_subagent`; `send_message` and `list_children`, so delegation is iterative and recoverable; depth-1 in `validateParams`; bounded result contract; cost rollup; child rendering with a transcript link. **No roles as of M2** (they landed afterwards, persona-only, in #213 — [`roles.md`](./roles.md)), **no attenuated permissions, and nothing prunes a child** — a child's capability is its parent's and its data is as durable as a user thread's (§1, §2). **Shipped** — see the note below for the five deviations | Design, develop, test and review a feature through children, and the parent's peak context stays below what doing the same work inline needs |
 | **M3** | **Asynchronous children** — a spawn that returns a handle instead of a report, `collect_subagent` as the join, `cancel_subagent` as the escape, and the interrupt cascade removed so stopping a turn stops the *wait* rather than the child. `cancelled` and `interrupted` join the result contract; the volatile context lists children by status. See [M3](#m3-asynchronous-children) for the contract and the tests. **Split:** the tree UI, aggregate status, approval routing for non-visible children and failure isolation move to M3.5, and the shared residency budget stays with [`thread-storage.md`](./thread-storage.md) §2.2. Caps are still measured, not pre-built (§6); M3 is what makes the IPC burst measurable | Two children spawned in one turn start within seconds of each other; `collect` with a 0 s timeout returns `running`; a cancelled child's files survive; a user message during a child's run is answered without losing the report; stopping a turn leaves the child running |
 | **M3.5** | The orchestration surface — parent→child tree, aggregate status per fan-out, approval routing for children the user cannot see, and the failure-isolation affordances that make one bad child obvious without reading each report. See [M3.5](#m35-the-orchestration-surface) | A fan-out of a dozen children is legible from the parent row alone; a child needing approval is reachable in one click |
-| **M4** | Context inheritance and routing — `fork_subagent`; an optional model argument on the spawn call, so a parent can route a child to a cheaper model. **Pipelines are wake rules, not a DSL** — see [M4](#m4-routing-and-inheritance). **Model argument shipped (#203); fork not built** | A fork inherits the parent's compaction state consistently, not raw pre-boundary messages |
+| **M4** | Context inheritance and routing — `fork_subagent`; an optional model argument on the spawn call, so a parent can route a child to a cheaper model. **Pipelines are wake rules, not a DSL** — see [M4](#m4-routing-and-inheritance). **Model argument shipped (#203), as did `reasoning_effort` and `role` (#213); fork not built** | A fork inherits the parent's compaction state consistently, not raw pre-boundary messages |
 | **M5** | Scoped implementation — writer children with explicit file partitioning; worktree-per-child isolation; optional JS orchestration sandbox | Deleting a parent removes children and their images; parallel writers do not lose updates |
 
 **M2 shipped, with five deviations.** None of them changes the capability; each is a place
@@ -667,7 +675,7 @@ follows from it, so this section is the contract, the loop changes, and the life
 ### 1. The tools
 
 ```ts
-'run_subagent': { alias: string, task: string }
+'run_subagent': { alias: string, task: string, model?: string, reasoning_effort?: string, role?: string }
   -> { childThreadId, alias, status: 'running' }              // returns immediately
 
 'collect_subagent': { children?: string[], timeout_seconds?: number }
