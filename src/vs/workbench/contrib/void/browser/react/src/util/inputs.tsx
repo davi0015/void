@@ -1342,6 +1342,7 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 	className,
 	arrowTouchesText = true,
 	matchInputWidth = false,
+	maxWidthPx,
 	gapPx = 0,
 	offsetPx = -6,
 	testId,
@@ -1357,6 +1358,12 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 	className?: string;
 	arrowTouchesText?: boolean;
 	matchInputWidth?: boolean;
+	/**
+	 * Cap on the menu's width. The menu is sized to its widest option, which one long
+	 * option detail can stretch past the sidebar it is anchored to; with a cap the rows
+	 * truncate instead. Undefined keeps the old behaviour (as wide as the content).
+	 */
+	maxWidthPx?: number;
 	gapPx?: number;
 	offsetPx?: number;
 	/** Stable selector for end-to-end tests: `data-void-dropdown` on the trigger, `-menu` and `-option` in the menu. */
@@ -1395,15 +1402,14 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 				apply({ availableHeight, elements, rects }) {
 					const maxHeight = Math.min(availableHeight)
 
+					// Ensure the width isn't constrained by the parent, but never past the caller's
+					// cap: a long option detail must not widen the menu off its anchor.
+					const wantedWidth = Math.max(rects.reference.width, measureRef.current?.offsetWidth ?? 0)
 					Object.assign(elements.floating.style, {
 						maxHeight: `${maxHeight}px`,
 						overflowY: 'auto',
-						// Ensure the width isn't constrained by the parent
-						width: `${Math.max(
-							rects.reference.width,
-							measureRef.current?.offsetWidth ?? 0
-						)}px`
-					});
+						width: `${maxWidthPx === undefined ? wantedWidth : Math.min(wantedWidth, maxWidthPx)}px`
+					})
 				},
 				padding: 8,
 				// Use viewport as boundary instead of any parent element
@@ -1446,6 +1452,16 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 		return () => document.removeEventListener('mousedown', handleClickOutside);
 	}, [isOpen, refs.floating, refs.reference]);
 
+	// Sized to the widest option so a short list reads as a column rather than a stretch,
+	// capped by `maxWidthPx`: a role description is a sentence, and without the cap it
+	// widened the menu past the composer it is anchored to. The rows truncate instead.
+	const menuWidthPx = () => {
+		const reference = refs.reference.current instanceof HTMLElement ? refs.reference.current.offsetWidth : 0
+		const measured = measureRef.current instanceof HTMLElement ? measureRef.current.offsetWidth : 0
+		const wanted = matchInputWidth ? reference : Math.max(reference, measured)
+		return maxWidthPx === undefined ? wanted : Math.min(wanted, maxWidthPx)
+	}
+
 	if (selectedOption === undefined)
 		return null
 
@@ -1482,7 +1498,7 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 				className="flex items-center h-4 bg-transparent whitespace-nowrap hover:brightness-90 w-full"
 				onClick={() => setIsOpen(!isOpen)}
 			>
-				<span className={`truncate ${arrowTouchesText ? 'mr-1' : ''}`}>
+				<span className={`truncate ${arrowTouchesText ? 'mr-1' : ''}`} title={getOptionDisplayName(selectedOption)}>
 					{getOptionDisplayName(selectedOption)}
 				</span>
 				<svg
@@ -1510,12 +1526,7 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 						position: strategy,
 						top: y ?? 0,
 						left: x ?? 0,
-						width: (matchInputWidth
-							? (refs.reference.current instanceof HTMLElement ? refs.reference.current.offsetWidth : 0)
-							: Math.max(
-								(refs.reference.current instanceof HTMLElement ? refs.reference.current.offsetWidth : 0),
-								(measureRef.current instanceof HTMLElement ? measureRef.current.offsetWidth : 0)
-							))
+						width: menuWidthPx()
 					}}
 					onWheel={(e) => e.stopPropagation()}
 				><div className='overflow-auto max-h-80'>
@@ -1529,7 +1540,7 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 								<div
 									data-void-dropdown-option={optionName}
 									key={optionName}
-									className={`flex items-center px-2 py-1 pr-4 cursor-pointer whitespace-nowrap
+									className={`flex items-center px-2 py-1 pr-4 cursor-pointer whitespace-nowrap overflow-hidden
 									transition-all duration-100
 									${thisOptionIsSelected ? 'bg-blue-500 text-white/80' : 'hover:bg-blue-500 hover:text-white/80'}
 								`}
@@ -1551,9 +1562,9 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 											</svg>
 										)}
 									</div>
-									<span className="flex justify-between items-center w-full gap-x-1">
-										<span>{optionName}</span>
-										<span className='opacity-60'>{optionDetail}</span>
+									<span className="flex justify-between items-center w-full gap-x-2 overflow-hidden">
+										<span className='truncate min-w-0'>{optionName}</span>
+										{optionDetail && <span className='truncate min-w-0 opacity-60 text-right' title={optionDetail}>{optionDetail}</span>}
 									</span>
 								</div>
 							);
