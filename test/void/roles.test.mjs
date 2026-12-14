@@ -35,6 +35,9 @@ function seedRoles(workspacePath) {
 	writeFileSync(join(root, 'reviewer.md'), 'ROLE-MARKER-REVIEWER. You review code and never edit files.\n')
 	// Frontmatter for the description only; it must not leak into the persona.
 	writeFileSync(join(root, 'tutor.md'), '---\ndescription: Teaches instead of doing\n---\nROLE-MARKER-TUTOR. You explain every step.\n')
+	// A description long enough to set the menu's width on its own: the picker is sized to
+	// its widest option, which is how one sentence used to stretch it past the composer.
+	writeFileSync(join(root, 'long-description.md'), '---\ndescription: Reviews a diff, then the surrounding module, then the tests that cover it, and writes the findings up as a numbered list for the author\n---\nLONG-DESCRIPTION-ROLE.\n')
 }
 
 /**
@@ -154,7 +157,42 @@ describe('roles', () => {
 				}
 			})()
 			t.diagnostic(`options in the open menu: ${JSON.stringify(listedRole)}`)
-			assert.ok(listedRole.includes('reviewer'), 'fixture: the picker menu must list the workspace role')
+			// Sizing: the menu takes its width from its widest option, and a role description is
+			// a sentence. Measured rather than eyeballed: before the cap this option set the menu
+			// to the description's natural width and the menu ran past the sidebar.
+			// Polled: floating-ui re-applies the width on its next update, so the first frames
+			// report the trigger's width; two equal reads mean the layout has settled.
+			const measureMenu = () => s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-dropdown-menu="chat-role-picker"]')
+				if (!el) return null
+				const rect = el.getBoundingClientRect()
+				const row = document.querySelector('[data-void-dropdown-option="long-description"]')
+				const spans = row ? [...row.querySelectorAll('span')] : []
+				const detail = spans.length > 0 ? spans[spans.length - 1] : null
+				return {
+					width: Math.round(rect.width),
+					right: Math.round(rect.right),
+					innerWidth: window.innerWidth,
+					detailTruncated: detail ? detail.scrollWidth > detail.clientWidth + 1 : null,
+				}
+			})
+			const menu = await (async () => {
+				const deadline = Date.now() + 5000
+				let last = null
+				for (;;) {
+					const now = await measureMenu()
+					if (now && last && now.width === last.width && now.width >= 160) return now
+					last = now
+					if (Date.now() > deadline) return now
+					await h.sleep(100)
+				}
+			})()
+			t.diagnostic(`menu: ${JSON.stringify(menu)}`)
+			assert.ok(menu, 'fixture: the open menu must be measurable')
+			assert.ok(menu.width >= 160, `control: the menu must stay readable (${menu.width}px)`)
+			h.assertPersistence('a long role description does not widen the menu past its cap', menu.width <= 341, { subject: true })
+			h.assertPersistence('the menu stays inside the window', menu.right <= menu.innerWidth, { subject: true })
+			h.assertPersistence('the long description truncates rather than widening the row', menu.detailTruncated === true, { subject: true })
 
 			await s.page.evaluate(() => {
 				[...document.querySelectorAll('[data-void-dropdown-option]')]

@@ -335,6 +335,8 @@ const ChatRoleDropdown = ({ className }: { className: string }) => {
 
 	return <VoidCustomDropdownBox
 		testId='chat-role-picker'
+		// A role description is a sentence: without a cap the menu widens past the composer.
+		maxWidthPx={340}
 		// Opened: re-read the directory, so a role written while this chat was open appears
 		// without a switch. Roles are files and nothing watches them.
 		onOpenChange={(open) => { if (open) refreshRoles() }}
