@@ -2781,6 +2781,20 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._setState({ allThreads: newThreads })
 	}
 
+	// The combined instructions a thread should carry right now: global AI
+	// instructions, `.voidrules`, `rulesPaths`, and the skills index. Frozen into the
+	// thread on its first send, and rebuilt at compaction — see
+	// `compactThread`'s write, which is the one moment the prefix cache can be broken
+	// for free.
+	private async _currentAiInstructionsOf(thread: ThreadType): Promise<string> {
+		const combined = await this._convertToLLMMessagesService.getCombinedAIInstructionsAsync()
+		// A child freezes its own prompt like any thread, plus the framing that tells it
+		// its final message is the whole result. `newThreadObject` appends the same text
+		// when it inherits a frozen parent, so a child is told once, not twice.
+		return isChildThread(thread) ? withSubagentPreamble(combined, thread.alias) : combined
+	}
+
+
 	private _setThreadFrozenAiInstructions(threadId: string, instructions: string) {
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return
@@ -5602,14 +5616,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// on disk the user sees an indicator and can manually re-apply via
 		// `read_file .voidrules`.
 		if (thread.frozenAiInstructions === undefined) {
-			const combined = await this._convertToLLMMessagesService.getCombinedAIInstructionsAsync()
-			// A child freezes its own first prompt like any thread, plus the framing that
-			// tells it its final message is the whole result. `newThreadObject` appends the
-			// same text when it inherits a frozen parent, so a child is told once, not twice.
-			const instructions = isChildThread(thread)
-				? withSubagentPreamble(combined, thread.alias)
-				: combined
-			this._setThreadFrozenAiInstructions(threadId, instructions)
+			this._setThreadFrozenAiInstructions(threadId, await this._currentAiInstructionsOf(thread))
 		}
 
 		// Add the user message immediately so the chat bubble appears right away.
@@ -7476,6 +7483,14 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				compactionBoundaryIdx: boundaryIdx,
 				compactionPercent: compactPercent,
 				compactionSavedTokens: savedTokens,
+				// Compaction discards the prefix cache that the freeze exists to protect, so
+				// it is the one moment the whole frozen zone can be rebuilt for free: a rules
+				// file edited since the first send, a skill added or deleted, or changed global
+				// AI instructions all reach the next request instead of waiting for a new
+				// chat. `lastAppliedRules` moves with it — otherwise the next message claims
+				// the rules changed when the fresh copy is already in the prompt.
+				frozenAiInstructions: await this._currentAiInstructionsOf(thread),
+				lastAppliedRules: await this._convertToLLMMessagesService.getCurrentVoidRulesContent(),
 			}
 			// Restore the pre-compaction latestUsage so the tooltip shows
 			// the user's last normal chat turn, not the compaction request.
