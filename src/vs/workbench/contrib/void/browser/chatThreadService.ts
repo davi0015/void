@@ -218,6 +218,12 @@ export type ThreadType = {
 	// before the first message is sent on a thread (no baseline → first send
 	// doesn't flag, only subsequent sends can).
 	lastAppliedRules?: string;
+	/**
+	 * Role this thread's persona comes from, from `.void/roles` or the user's home.
+	 * Absent means the built-in persona, which is what every thread that never
+	 * picked one uses.
+	 */
+	roleName?: string;
 
 	// Full combined AI instructions (globalAIInstructions + .voidrules) frozen
 	// on the thread's first send. Passed to prepareLLMChatMessages on every
@@ -690,6 +696,12 @@ export interface IChatThreadService {
 	// other. Returns the new thread's id.
 	createThread(): string;
 	switchToThread(threadId: string): Promise<void>;
+	/**
+	 * Select the role a thread's persona comes from, or `undefined` for the built-in one.
+	 * Takes effect on the next request: the prompt is rebuilt per request, so a switch
+	 * does not need a new chat.
+	 */
+	setThreadRole(threadId: string, roleName: string | undefined): void;
 
 	/**
 	 * The model a thread runs with: what it last ran with, the pick waiting for its
@@ -2794,7 +2806,25 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return isChildThread(thread) ? withSubagentPreamble(combined, thread.alias) : combined
 	}
 
-
+	/**
+	 * Persist a thread's role selection.
+	 *
+	 * Nothing else has to happen for it to take effect: the persona is read fresh on
+	 * every request (`prepareLLMChatMessages`), so the next message in this thread is
+	 * already on the new role. Deliberately not part of the frozen instructions — a
+	 * role is the one prompt input a user is expected to change mid-chat, and a
+	 * compaction is not needed for it.
+	 */
+	setThreadRole(threadId: string, roleName: string | undefined): void {
+		const thread = this.state.allThreads[threadId]
+		if (!thread || thread.roleName === roleName) return
+		const updated: ThreadType = roleName === undefined
+			? { ...thread }
+			: { ...thread, roleName }
+		if (roleName === undefined) delete updated.roleName
+		this._storeThread(threadId, updated)
+		this._setState({ allThreads: { ...this.state.allThreads, [threadId]: updated } })
+	}
 	private _setThreadFrozenAiInstructions(threadId: string, instructions: string) {
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return
@@ -4781,6 +4811,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				threadId,
 				pendingImageBytes,
 				frozenAiInstructions,
+				roleName: currentThread?.roleName,
 				manualCompaction,
 				overflowRelief: relief,
 			})
@@ -7369,6 +7400,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				modelSelection,
 				chatMode,
 				frozenAiInstructions,
+				roleName: currentThread?.roleName,
 				manualCompaction,
 			})
 			return new Promise<string>((resolve, reject) => {

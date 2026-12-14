@@ -327,8 +327,17 @@ const modeHasTools = (mode: ChatMode) => levelOfChatMode[mode] >= levelOfChatMod
 const modeCanAct = (mode: ChatMode) => levelOfChatMode[mode] >= levelOfChatMode['agent']
 
 
-export const chat_systemMessage = ({ chatMode: mode, tools }: Pick<ChatPromptContext, 'chatMode' | 'tools'>) => {
-	const header = (`You are a pragmatic senior software engineer working as the user's pair-programmer in a code editor.\
+export const chat_systemMessage = ({ chatMode: mode, tools, rolePersona }: Pick<ChatPromptContext, 'chatMode' | 'tools'> & { rolePersona?: string }) => {
+	const builtInPersona = `You are a pragmatic senior software engineer working as the user's pair-programmer in a code editor.`
+
+	// A role replaces the persona and nothing else. The mode instruction below, the tool
+	// definitions and the mechanics are generated from the turn's real surface, so a
+	// user-written persona that had to restate them could drift from what the agent can
+	// actually call. `rolePersona` is the body of the selected role file; absent means the
+	// built-in persona, which is what every thread that never picked one gets.
+	const persona = rolePersona?.trim() || builtInPersona
+
+	const header = (`${persona}\
 ${chatModePersona[mode]}
 You own the problems you're given end-to-end: you investigate, decide, act, and verify your work. You commit to solutions instead of handing back lists of options for the user to choose from. You match the directness and judgment of an experienced engineer who knows when to gather more information and when to act on what they already have.
 Be direct — don't open with filler like "Got it", "Great question!", or "Sure!". Prioritize technical accuracy over agreeing with the user; if their approach has problems, state your concern and propose an alternative. Match the user's level of detail — terse question, terse answer.

@@ -75,10 +75,14 @@ async function scanSkillRoot(root: URI, fileService: IFileService): Promise<Disc
 }
 
 /** The roots to scan, in precedence order: workspace folders, then the user's home. */
-function skillRootsOf(roots: SkillRoots): URI[] {
-	const uris = roots.workspaceFolderUris.map(folderUri => URI.joinPath(folderUri, '.void', 'skills'))
-	if (roots.userHomeUri) uris.push(URI.joinPath(roots.userHomeUri, '.void', 'skills'))
+function rootsOf(roots: SkillRoots, kind: 'skills' | 'roles'): URI[] {
+	const uris = roots.workspaceFolderUris.map(folderUri => URI.joinPath(folderUri, '.void', kind))
+	if (roots.userHomeUri) uris.push(URI.joinPath(roots.userHomeUri, '.void', kind))
 	return uris
+}
+
+function skillRootsOf(roots: SkillRoots): URI[] {
+	return rootsOf(roots, 'skills')
 }
 
 /**
@@ -104,8 +108,22 @@ export async function discoverSkills(roots: SkillRoots, fileService: IFileServic
  * advertisement the loader cannot open is worse than not advertising at all.
  */
 export async function findSkillByName(name: string, roots: SkillRoots, fileService: IFileService): Promise<DiscoveredSkill | undefined> {
-	for (const root of skillRootsOf(roots)) {
-		const match = (await scanSkillRoot(root, fileService)).find(skill => skill.name === name)
+	return findInRoots(name, skillRootsOf(roots), fileService)
+}
+
+/**
+ * The file for a role name, from `.void/roles` in the same two roots.
+ *
+ * A role is one flat `<name>.md` (a directory bundle is tolerated because the scan
+ * is shared with skills, but nothing documents it), and workspace shadows global.
+ */
+export async function findRoleByName(name: string, roots: SkillRoots, fileService: IFileService): Promise<DiscoveredSkill | undefined> {
+	return findInRoots(name, rootsOf(roots, 'roles'), fileService)
+}
+
+async function findInRoots(name: string, roots: readonly URI[], fileService: IFileService): Promise<DiscoveredSkill | undefined> {
+	for (const root of roots) {
+		const match = (await scanSkillRoot(root, fileService)).find(entry => entry.name === name)
 		if (match) return match
 	}
 	return undefined
