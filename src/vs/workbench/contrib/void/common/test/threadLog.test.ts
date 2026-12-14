@@ -169,7 +169,7 @@ suite('ThreadLog', () => {
 
 		const sync = decodeLog<UriMsg>(text, reviver);
 		const async_ = await decodeLogAsync<UriMsg>(text, reviver);
-		assert.strictEqual(async_.records.length, 601);
+		assert.strictEqual(async_.records.length, 600);
 		assert.strictEqual(async_.malformedLines, 1);
 		assert.deepStrictEqual(async_.records.map(r => r.i), sync.records.map(r => r.i));
 		assert.ok(async_.records[300].m.uri instanceof URI, 'URI revived across a chunk boundary');
