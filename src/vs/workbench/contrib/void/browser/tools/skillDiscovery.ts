@@ -92,8 +92,17 @@ function skillRootsOf(roots: SkillRoots): URI[] {
  * is the one the index lists and the one the loader returns.
  */
 export async function discoverSkills(roots: SkillRoots, fileService: IFileService): Promise<DiscoveredSkill[]> {
+	return discoverFromRoots(skillRootsOf(roots), fileService)
+}
+
+/** Every discoverable role, first name wins, from `.void/roles` in the same two roots. */
+export async function discoverRoles(roots: SkillRoots, fileService: IFileService): Promise<DiscoveredSkill[]> {
+	return discoverFromRoots(rootsOf(roots, 'roles'), fileService)
+}
+
+async function discoverFromRoots(rootUris: readonly URI[], fileService: IFileService): Promise<DiscoveredSkill[]> {
 	const byName = new Map<string, DiscoveredSkill>()
-	for (const root of skillRootsOf(roots)) {
+	for (const root of rootUris) {
 		for (const skill of await scanSkillRoot(root, fileService)) {
 			if (!byName.has(skill.name)) byName.set(skill.name, skill)
 		}

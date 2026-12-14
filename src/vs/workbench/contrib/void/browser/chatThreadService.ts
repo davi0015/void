@@ -224,6 +224,12 @@ export type ThreadType = {
 	 * picked one uses.
 	 */
 	roleName?: string;
+	/**
+	 * Model-selection options this thread runs with when a send does not supply its own:
+	 * `reasoningEffort` today, which is what a parent routes a subagent with. Persisted,
+	 * so a continued child keeps the level it was spawned with.
+	 */
+	modelSelectionOptionsOverride?: ModelSelectionOptions;
 
 	// Full combined AI instructions (globalAIInstructions + .voidrules) frozen
 	// on the thread's first send. Passed to prepareLLMChatMessages on every
@@ -702,6 +708,8 @@ export interface IChatThreadService {
 	 * does not need a new chat.
 	 */
 	setThreadRole(threadId: string, roleName: string | undefined): void;
+	/** Every role a thread or a subagent may select. */
+	getAvailableRoles(): Promise<{ name: string, description: string }[]>;
 
 	/**
 	 * The model a thread runs with: what it last ran with, the pick waiting for its
@@ -2806,6 +2814,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return isChildThread(thread) ? withSubagentPreamble(combined, thread.alias) : combined
 	}
 
+	getAvailableRoles(): Promise<{ name: string, description: string }[]> {
+		return this._convertToLLMMessagesService.listRoles()
+	}
+
 	/**
 	 * Persist a thread's role selection.
 	 *
@@ -3934,6 +3946,29 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			? this._requestedChildModel(request.model)
 			: this._threadModelSelection(parent.id)
 		if (childModelSelection) child.draftModelSelection = childModelSelection
+
+		// A reasoning level or a role that cannot be honoured is refused, not dropped: the
+		// parent is routing a child on purpose, and a run that silently used the default
+		// effort or the parent's persona would be reported as configured.
+		const effort = request.reasoningEffort?.trim()
+		if (effort) {
+			if (!childModelSelection) {
+				throw new Error('reasoning_effort needs a model to apply to, and no model could be resolved for the child. Pass model as "provider/model", or omit reasoning_effort.')
+			}
+			const capabilities = getModelCapabilities(childModelSelection.providerName, childModelSelection.modelName, this._settingsService.state.overridesOfModel)
+			const reasoning = capabilities.reasoningCapabilities
+			const slider = reasoning ? reasoning.reasoningSlider : undefined
+			if (slider?.type !== 'effort_slider') {
+				throw new Error(`"${childModelSelection.providerName}/${childModelSelection.modelName}" has no reasoning levels, so reasoning_effort was not applied and the subagent was not started. Omit it, or route to a model that lists levels.`)
+			}
+			if (!slider.values.includes(effort)) {
+				throw new Error(`"${effort}" is not a reasoning level of "${childModelSelection.providerName}/${childModelSelection.modelName}". Available: ${slider.values.join(', ')}.`)
+			}
+			child.modelSelectionOptionsOverride = { ...child.modelSelectionOptionsOverride, reasoningEffort: effort }
+		}
+		// A named role, else the parent's: a fan-out of one job should sound like the parent.
+		if (request.role) child.roleName = request.role
+		else if (parent.roleName) child.roleName = parent.roleName
 		// Indexed like any other thread. The index is what startup reads, so a child
 		// left out of it would be persisted and unreachable on the next launch, which
 		// is not "inspectable". Not pinned: `pinnedThreadIds` is the tab strip, and a
@@ -3942,7 +3977,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._storeThread(child.id, child, true)
 		this._setState({ allThreads: { ...this.state.allThreads, [child.id]: child } })
 
-		return { childThreadId: child.id, result: this._runChildThread(child.id, task) }
+		return { childThreadId: child.id, result: this._runChildThread(child.id, task, effort ? { reasoningEffort: effort } : undefined) }
 	}
 
 	/** Children the manager cancelled explicitly, so the rejected path can say `cancelled`. */
@@ -4379,7 +4414,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * turn so `_statusOfChild` can answer "is this child working right now" without
 	 * guessing from a stream state that a paused child also has.
 	 */
-	private async _runChildThread(childThreadId: string, task: string): Promise<SubagentOutcome> {
+	private async _runChildThread(childThreadId: string, task: string, optionsOverride?: ModelSelectionOptions): Promise<SubagentOutcome> {
 		// Recorded before the first await, so a collect dispatched in the same tick as the
 		// spawn sees `running` rather than a child with no run at all.
 		this._runningChildIds.add(childThreadId)
@@ -4387,13 +4422,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const runSelection = this._threadModelSelection(childThreadId)
 		if (runSelection) this._recordChildRunModel(childThreadId, runSelection)
 		try {
-			return await this._runChildTurn(childThreadId, task)
+			return await this._runChildTurn(childThreadId, task, optionsOverride)
 		} finally {
 			this._runningChildIds.delete(childThreadId)
 		}
 	}
 
-	private async _runChildTurn(childThreadId: string, task: string): Promise<SubagentOutcome> {
+	private async _runChildTurn(childThreadId: string, task: string, optionsOverride?: ModelSelectionOptions): Promise<SubagentOutcome> {
 		let run: Promise<void> | undefined
 		try {
 			// The same send path a user message takes, so the child gets the directory
@@ -4404,6 +4439,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			await this._addUserMessageAndStreamResponse({
 				userMessage: task,
 				threadId: childThreadId,
+				modelSelectionOptionsOverride: optionsOverride,
 				onRun: r => { run = r },
 			})
 		} catch (error) {
@@ -5730,8 +5766,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			}
 		}
 
-		if (modelSelectionOptionsOverride) {
-			modelProps.modelSelectionOptions = { ...modelProps.modelSelectionOptions, ...modelSelectionOptionsOverride }
+		// A send may carry its own options; a child spawned with a reasoning level carries
+		// them on the thread, so its later turns keep the level its parent chose.
+		const effectiveOptionsOverride = modelSelectionOptionsOverride ?? this.state.allThreads[threadId]?.modelSelectionOptionsOverride
+		if (effectiveOptionsOverride) {
+			modelProps.modelSelectionOptions = { ...modelProps.modelSelectionOptions, ...effectiveOptionsOverride }
 		}
 		this._setThreadLastUsedModelSelection(threadId, modelProps.modelSelection)
 		// The run now defines this chat's model: a pick that was waiting for a send
@@ -7695,6 +7734,10 @@ class DelegationService implements IDelegationService {
 
 	startSubagent(request: RunSubagentRequest): StartedSubagent {
 		return this._chatThreadService.startSubagent(request)
+	}
+
+	listRoles(): Promise<{ name: string, description: string }[]> {
+		return this._chatThreadService.getAvailableRoles()
 	}
 
 	continueSubagent(request: ContinueSubagentRequest): StartedSubagent {

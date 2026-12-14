@@ -11,7 +11,7 @@ import { ChatMessage, CompactionInfo } from '../common/chatThreadServiceTypes.js
 import { getIsReasoningEnabledState, getReservedOutputTokenSpace, getModelCapabilities } from '../common/modelCapabilities.js';
 import { snapToLegalBoundary } from '../common/compactionBoundary.js';
 import { formatSkillsIndex, skillBodyOf } from '../common/skills.js';
-import { discoverSkills, findRoleByName } from './tools/skillDiscovery.js';
+import { discoverRoles, discoverSkills, findRoleByName } from './tools/skillDiscovery.js';
 import { reParsedToolXMLString, chat_systemMessage, chat_volatileContext, type VolatileSubagent } from '../common/prompt/prompts.js';
 import { scratchRootUri } from '../common/scratchPad.js';
 import { availableTools } from './tools/toolRegistry.js';
@@ -937,6 +937,8 @@ export interface IConvertToLLMMessageService {
 	// Returns globalAIInstructions + .voidrules combined. Used by
 	// chatThreadService to freeze instructions on a thread's first send so
 	// subsequent turns reuse the same prefix (keeps provider cache warm).
+	// Every role a thread can select, workspace shadows global by name.
+	listRoles(): Promise<{ name: string, description: string }[]>
 	getCombinedAIInstructionsAsync(): Promise<string>
 }
 
@@ -1158,6 +1160,21 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 	 * role file was deleted keeps working on the built-in persona instead of failing
 	 * every request.
 	 */
+	/**
+	 * Every selectable role, workspace ones shadowing the user's by name.
+	 *
+	 * Used by the picker and by `run_subagent`, which refuses a role it cannot find
+	 * rather than letting a child run on the built-in persona while its parent believes
+	 * it configured one.
+	 */
+	listRoles: IConvertToLLMMessageService['listRoles'] = async () => {
+		const workspaceFolderUris = this.workspaceContextService.getWorkspace().folders.map(folder => folder.uri)
+		let userHomeUri
+		try { userHomeUri = await this.pathService.userHome() } catch { userHomeUri = undefined }
+		const found = await discoverRoles({ workspaceFolderUris, userHomeUri }, this.fileService)
+		return found.map(role => ({ name: role.name, description: role.description }))
+	}
+
 	private async _rolePersonaOf(roleName: string): Promise<string | undefined> {
 		const workspaceFolderUris = this.workspaceContextService.getWorkspace().folders.map(folder => folder.uri)
 		let userHomeUri
