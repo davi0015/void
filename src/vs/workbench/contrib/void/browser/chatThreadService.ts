@@ -19,7 +19,7 @@ import { AUTO_COMPACT_PERCENT, AUTO_COMPACT_PROTECT_TURNS, liveViewChars, should
 import { isContextOverflowError } from '../common/contextOverflow.js';
 import { AnthropicReasoning, getErrorMessage, type LLMUsage, RawToolCallObj, RawToolParamsObj, ResponsesReasoningRef } from '../common/sendLLMMessageTypes.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
-import { FeatureName, ModelSelection, ModelSelectionOptions } from '../common/voidSettingsTypes.js';
+import { ChatMode, FeatureName, ModelSelection, ModelSelectionOptions } from '../common/voidSettingsTypes.js';
 import { IVoidSettingsService } from '../common/voidSettingsService.js';
 import { mergeRecordWrites } from '../common/storageMerge.js';
 import { approvalIsWorkspaceScoped, approvalTypeOfBuiltinToolName, BuiltinToolCallParams, chatModeOfChildThread, CollectedSubagent, delegationToolNames, effectiveAutoApproveMode, isToolAvailableInChatMode, normalizeThreadPermissionMode, ThreadPermissionMode, ToolCallParams, ToolName, ToolResult } from '../common/toolsServiceTypes.js';
@@ -309,6 +309,21 @@ export type ThreadType = {
 	// normalizes to 'read_only' so legacy behavior is unchanged.
 	// Persisted as part of the thread blob.
 	permissionMode?: ThreadPermissionMode;
+
+	// Per-chat mode ('normal' | 'gather' | 'agent' | 'orchestrator'), selected from the
+	// chat input box next to the permission and model dropdowns.
+	//
+	// Not a preference: the mode decides which builtin tools this thread may call
+	// (`isToolAvailableInChatMode`), what the model is told it can do, and whether it can
+	// delegate at all. So it belongs to the thread the way `permissionMode` does, and
+	// absent means "follow the window's Chat setting" — which is every thread written
+	// before this field existed, and what a chat that never picked a mode does. Picking
+	// one writes this field and nothing else, so a choice in one tab cannot change the
+	// tool surface of the tab next door.
+	//
+	// A child stores none of its own: it runs one rung down from its parent, derived at
+	// read time by `_chatModeOfThread`.
+	chatMode?: ChatMode;
 
 	// Which store this thread's messages are in. `THREAD_STORE_FORMAT_LOG` means
 	// `threads/<id>/messages.jsonl`; absent means the mirrored `void.chatMsg.*` keys,
@@ -710,6 +725,20 @@ export interface IChatThreadService {
 	setThreadRole(threadId: string, roleName: string | undefined): void;
 	/** Every role a thread or a subagent may select. */
 	getAvailableRoles(): Promise<{ name: string, description: string }[]>;
+	/**
+	 * The mode a thread runs with: its own `chatMode`, or the window's Chat setting when
+	 * it has never picked one; a child runs one rung down from its parent. The run, the
+	 * compaction, the tool-availability check and the picker all resolve here, so they
+	 * cannot disagree.
+	 */
+	getChatModeForThread(threadId: string | undefined): ChatMode;
+	/**
+	 * Persist a thread's mode, or `undefined` to follow the window's setting again. Only
+	 * this thread changes: the mode decides the tool surface, so writing it window-wide
+	 * (which is what the setting used to be driven by) made a choice in one tab switch
+	 * the tools of every other tab.
+	 */
+	setThreadChatMode(threadId: string, chatMode: ChatMode | undefined): void;
 
 	/**
 	 * The model a thread runs with: what it last ran with, the pick waiting for its
@@ -2837,6 +2866,39 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._storeThread(threadId, updated)
 		this._setState({ allThreads: { ...this.state.allThreads, [threadId]: updated } })
 	}
+
+	/**
+	 * The mode a thread runs with — one resolution for the run, the compaction, the
+	 * tool-availability check and the picker, so the four cannot disagree.
+	 */
+	getChatModeForThread(threadId: string | undefined): ChatMode {
+		return this._chatModeOfThread(threadId)
+	}
+
+	/** Persist a thread's mode, or `undefined` to follow the window's Chat setting again. */
+	setThreadChatMode(threadId: string, chatMode: ChatMode | undefined): void {
+		const thread = this.state.allThreads[threadId]
+		if (!thread || thread.chatMode === chatMode) return
+		const updated: ThreadType = chatMode === undefined
+			? { ...thread }
+			: { ...thread, chatMode }
+		if (chatMode === undefined) delete updated.chatMode
+		this._storeThread(threadId, updated)
+		this._setState({ allThreads: { ...this.state.allThreads, [threadId]: updated } })
+	}
+
+	// The thread's own mode, else the window's Chat setting; a child one rung down from
+	// its parent (delegation does not inherit — §5 of the multiagent design). Taking the
+	// parent's resolved mode rather than the global is what keeps a child's tool surface
+	// consistent with the parent the user is looking at.
+	private _chatModeOfThread(threadId: string | undefined): ChatMode {
+		const { chatMode: globalChatMode } = this._settingsService.state.globalSettings
+		const thread = threadId ? this.state.allThreads[threadId] : undefined
+		if (!thread) return globalChatMode
+		if (thread.parentThreadId === undefined) return thread.chatMode ?? globalChatMode
+		const parent = this.state.allThreads[thread.parentThreadId]
+		return chatModeOfChildThread(parent ? (parent.chatMode ?? globalChatMode) : globalChatMode)
+	}
 	private _setThreadFrozenAiInstructions(threadId: string, instructions: string) {
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return
@@ -3677,10 +3739,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// to name every delegation tool in every mode, and a model on the XML path has no schema
 		// to stop it. Capability has to be enforced where the call runs, not only where it is
 		// advertised, or a tool that was only ever mentioned becomes a tool that works.
-		const { chatMode: globalChatMode } = this._settingsService.state.globalSettings
-		const callMode = this.state.allThreads[threadId]?.parentThreadId !== undefined
-			? chatModeOfChildThread(globalChatMode)
-			: globalChatMode
+		const callMode = this._chatModeOfThread(threadId)
 		if (isBuiltInTool && !isToolAvailableInChatMode(toolName, callMode)) {
 			const availableForMode = builtinToolNames
 				.filter(n => isToolAvailableInChatMode(n, callMode))
@@ -4678,10 +4737,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Read once per run, so a mode change mid-loop cannot switch the tool list under
 		// it. A child runs one rung down — never above its parent, never above `agent` —
 		// because delegation does not inherit (§5 of the multiagent design).
-		const { chatMode: globalChatMode } = this._settingsService.state.globalSettings
-		const chatMode = this.state.allThreads[threadId]?.parentThreadId !== undefined
-			? chatModeOfChildThread(globalChatMode)
-			: globalChatMode
+		const chatMode = this._chatModeOfThread(threadId)
 		const { overridesOfModel } = this._settingsService.state
 
 		let nMessagesSent = 0
@@ -5647,7 +5703,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// date, terminals — ~200-300 chars) plus a compact diff of any
 		// files/directories that changed since the last snapshot (persisted on
 		// the thread so it survives window reload).
-		const { chatMode } = this._settingsService.state.globalSettings
+		const chatMode = this._chatModeOfThread(threadId)
 		const isFirstUserMessage = !thread.messages.some(m => m.role === 'user')
 		const needsFullListing = isFirstUserMessage || !thread.directorySnapshot
 		const { volatile: volatileBlock, directorySnapshot } = await this._convertToLLMMessagesService.generateChatVolatileContext({
@@ -7427,7 +7483,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const { overridesOfModel } = this._settingsService.state
 		const modelSelectionOptions = this._settingsService.state.optionsOfModelSelection['Chat'][modelSelection.providerName]?.[modelSelection.modelName]
 
-		const { chatMode } = this._settingsService.state.globalSettings
+		const chatMode = this._chatModeOfThread(currentThread?.id)
 		// The summarisation request's id, so the Stop button can abort it. A ref
 		// because the id only exists once the request is sent, which happens
 		// after the stream state below is installed.

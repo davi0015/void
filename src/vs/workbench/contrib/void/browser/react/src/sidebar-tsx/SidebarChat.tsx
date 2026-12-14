@@ -272,22 +272,33 @@ const detailOfChatMode = {
 }
 
 
+// Per-chat mode selector. The mode decides the chat's tool surface — which builtin
+// tools are offered and what the model is told it can do — so it lives on the thread
+// (`chatMode`), the way the permission mode and the model do. Writing the window's
+// Chat setting here made a choice in one tab switch the tools of every other tab; a
+// chat that has never picked a mode still follows that setting.
 const ChatModeDropdown = ({ className }: { className: string }) => {
 	const accessor = useAccessor()
 
-	const voidSettingsService = accessor.get('IVoidSettingsService')
+	const chatThreadsService = accessor.get('IChatThreadService')
+	const chatThreadsState = useChatThreadsState()
 	const settingsState = useSettingsState()
+	const currentThreadId = chatThreadsState.currentThreadId
+	const currentThread = chatThreadsState.allThreads[currentThreadId]
 
 	const options: ChatMode[] = useMemo(() => ['normal', 'gather', 'agent', 'orchestrator'], [])
+	const selectedMode = currentThread?.chatMode ?? settingsState.globalSettings.chatMode
 
 	const onChangeOption = useCallback((newVal: ChatMode) => {
-		voidSettingsService.setGlobalSetting('chatMode', newVal)
-	}, [voidSettingsService])
+		if (!currentThreadId) return
+		chatThreadsService.setThreadChatMode(currentThreadId, newVal)
+	}, [chatThreadsService, currentThreadId])
 
 	return <VoidCustomDropdownBox
+		testId='chat-mode-picker'
 		className={className}
 		options={options}
-		selectedOption={settingsState.globalSettings.chatMode}
+		selectedOption={selectedMode}
 		onChangeOption={onChangeOption}
 		getOptionDisplayName={(val) => nameOfChatMode[val]}
 		getOptionDropdownName={(val) => nameOfChatMode[val]}
