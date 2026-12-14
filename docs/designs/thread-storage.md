@@ -194,6 +194,7 @@ Usage fields are split into their own key precisely because they change at ~5 Hz
 | `customTitle` | small | | DB |
 | `workspaceUri`, `workspaceLabel` | small | | DB |
 | `permissionMode` | small | | DB |
+| `chatMode` | small | the thread's mode; absent = follow the window's Chat setting | DB |
 | `lastUsedModelSelection` | small | | DB |
 | `importedFromWorkspaceUri`, `importedFromThreadId`, `importedAt` | small | | DB |
 | `compactionBoundaryIdx`, `compactionPercent` | small | anchor stays a number | DB |
