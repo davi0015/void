@@ -298,6 +298,58 @@ const ChatModeDropdown = ({ className }: { className: string }) => {
 }
 
 
+// Per-chat role selector: the persona this chat's requests carry, from `.void/roles` in
+// the workspace or the user's home. '' is the built-in persona, so a chat that never
+// picks one behaves exactly as before roles existed. Unlike the model and the rules,
+// the role is read fresh on every request, so switching here changes the prompt on the
+// next message rather than at the next compaction.
+const ChatRoleDropdown = ({ className }: { className: string }) => {
+	const accessor = useAccessor()
+
+	const chatThreadsService = accessor.get('IChatThreadService')
+	const chatThreadsState = useChatThreadsState()
+	const currentThreadId = chatThreadsState.currentThreadId
+	const currentThread = chatThreadsState.allThreads[currentThreadId]
+	const selectedRole = currentThread?.roleName ?? ''
+
+	// Roles are files and nothing watches them, so the list is loaded when the chat
+	// changes and when the picker mounts; a role written while the chat is open appears
+	// after the next switch, the same staleness `.voidrules` has.
+	const [roles, setRoles] = useState<{ name: string, description: string }[]>([])
+	const refreshRoles = useCallback(() => {
+		chatThreadsService.getAvailableRoles()
+			.then(found => setRoles(found))
+			.catch(() => setRoles([]))
+	}, [chatThreadsService])
+	useEffect(() => { refreshRoles() }, [refreshRoles, currentThreadId])
+
+	const options = useMemo(() => ['', ...roles.map(role => role.name)], [roles])
+	const descriptionOf = useMemo(() => new Map(roles.map(role => [role.name, role.description])), [roles])
+
+	const onChangeOption = useCallback((roleName: string) => {
+		if (!currentThreadId) return
+		chatThreadsService.setThreadRole(currentThreadId, roleName === '' ? undefined : roleName)
+	}, [chatThreadsService, currentThreadId])
+
+	const labelOf = (roleName: string) => roleName === '' ? 'Default role' : roleName
+
+	return <VoidCustomDropdownBox
+		testId='chat-role-picker'
+		// Opened: re-read the directory, so a role written while this chat was open appears
+		// without a switch. Roles are files and nothing watches them.
+		onOpenChange={(open) => { if (open) refreshRoles() }}
+		className={className}
+		options={options}
+		selectedOption={selectedRole}
+		onChangeOption={onChangeOption}
+		getOptionDisplayName={labelOf}
+		getOptionDropdownName={labelOf}
+		getOptionDropdownDetail={(roleName) => roleName === '' ? 'The built-in persona' : (descriptionOf.get(roleName) || '')}
+		getOptionsEqual={(a, b) => a === b}
+	/>
+}
+
+
 const nameOfPermissionMode: { [mode in ThreadPermissionMode]: string } = {
 	'read_only': 'Read Only',
 	'workspace_write': 'Workspace Write',
@@ -950,6 +1002,7 @@ export const VoidChatArea: React.FC<VoidChatAreaProps> = ({
 					<div className='flex flex-wrap items-center gap-x-1.5 gap-y-1 flex-1 min-w-0 text-nowrap'>
 						{featureName === 'Chat' && <ChatModeDropdown className='text-xs text-void-fg-3 bg-void-bg-1 border border-void-border-2 rounded py-0.5 px-1' />}
 						{featureName === 'Chat' && <ThreadPermissionDropdown className='text-xs text-void-fg-3 bg-void-bg-1 border border-void-border-2 rounded py-0.5 px-1' />}
+						{featureName === 'Chat' && <ChatRoleDropdown className='text-xs text-void-fg-3 bg-void-bg-1 border border-void-border-2 rounded py-0.5 px-1' />}
 						<div className='flex flex-wrap items-center gap-x-1.5 gap-y-1 flex-auto min-w-0'>
 							<ReasoningOptionSlider featureName={featureName} threadOptions={threadReasoningOptions} onChangeThreadOptions={onChangeThreadReasoningOptions} />
 							<ModelDropdown featureName={featureName} className='text-xs text-void-fg-3 bg-void-bg-1 rounded flex-auto min-w-0' />

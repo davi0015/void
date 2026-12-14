@@ -1344,6 +1344,8 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 	matchInputWidth = false,
 	gapPx = 0,
 	offsetPx = -6,
+	testId,
+	onOpenChange,
 }: {
 	options: T[];
 	selectedOption: T | undefined;
@@ -1357,8 +1359,13 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 	matchInputWidth?: boolean;
 	gapPx?: number;
 	offsetPx?: number;
+	/** Stable selector for end-to-end tests: `data-void-dropdown` on the trigger, `-menu` and `-option` in the menu. */
+	testId?: string;
+	/** Called whenever the menu opens or closes, so a caller can refresh a list that is read from disk. */
+	onOpenChange?: (open: boolean) => void;
 }) => {
-	const [isOpen, setIsOpen] = useState(false);
+	const [isOpen, setIsOpenState] = useState(false);
+	const setIsOpen = (open: boolean) => { setIsOpenState(open); onOpenChange?.(open) };
 	const measureRef = useRef<HTMLDivElement>(null);
 
 	// Replace manual positioning with floating-ui
@@ -1470,6 +1477,7 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 			{/* Select Button */}
 			<button
 				type='button'
+				data-void-dropdown={testId}
 				ref={refs.setReference}
 				className="flex items-center h-4 bg-transparent whitespace-nowrap hover:brightness-90 w-full"
 				onClick={() => setIsOpen(!isOpen)}
@@ -1495,6 +1503,7 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 			{/* Dropdown Menu */}
 			{isOpen && (
 				<div
+					data-void-dropdown-menu={testId}
 					ref={refs.setFloating}
 					className="z-[100] bg-void-bg-1 border-void-border-3 border rounded shadow-lg"
 					style={{
@@ -1518,6 +1527,7 @@ export const VoidCustomDropdownBox = <T extends NonNullable<any>>({
 
 							return (
 								<div
+									data-void-dropdown-option={optionName}
 									key={optionName}
 									className={`flex items-center px-2 py-1 pr-4 cursor-pointer whitespace-nowrap
 									transition-all duration-100
