@@ -75,10 +75,14 @@ async function scanSkillRoot(root: URI, fileService: IFileService): Promise<Disc
 }
 
 /** The roots to scan, in precedence order: workspace folders, then the user's home. */
-function skillRootsOf(roots: SkillRoots): URI[] {
-	const uris = roots.workspaceFolderUris.map(folderUri => URI.joinPath(folderUri, '.void', 'skills'))
-	if (roots.userHomeUri) uris.push(URI.joinPath(roots.userHomeUri, '.void', 'skills'))
+function rootsOf(roots: SkillRoots, kind: 'skills' | 'roles'): URI[] {
+	const uris = roots.workspaceFolderUris.map(folderUri => URI.joinPath(folderUri, '.void', kind))
+	if (roots.userHomeUri) uris.push(URI.joinPath(roots.userHomeUri, '.void', kind))
 	return uris
+}
+
+function skillRootsOf(roots: SkillRoots): URI[] {
+	return rootsOf(roots, 'skills')
 }
 
 /**
@@ -88,8 +92,17 @@ function skillRootsOf(roots: SkillRoots): URI[] {
  * is the one the index lists and the one the loader returns.
  */
 export async function discoverSkills(roots: SkillRoots, fileService: IFileService): Promise<DiscoveredSkill[]> {
+	return discoverFromRoots(skillRootsOf(roots), fileService)
+}
+
+/** Every discoverable role, first name wins, from `.void/roles` in the same two roots. */
+export async function discoverRoles(roots: SkillRoots, fileService: IFileService): Promise<DiscoveredSkill[]> {
+	return discoverFromRoots(rootsOf(roots, 'roles'), fileService)
+}
+
+async function discoverFromRoots(rootUris: readonly URI[], fileService: IFileService): Promise<DiscoveredSkill[]> {
 	const byName = new Map<string, DiscoveredSkill>()
-	for (const root of skillRootsOf(roots)) {
+	for (const root of rootUris) {
 		for (const skill of await scanSkillRoot(root, fileService)) {
 			if (!byName.has(skill.name)) byName.set(skill.name, skill)
 		}
@@ -104,8 +117,22 @@ export async function discoverSkills(roots: SkillRoots, fileService: IFileServic
  * advertisement the loader cannot open is worse than not advertising at all.
  */
 export async function findSkillByName(name: string, roots: SkillRoots, fileService: IFileService): Promise<DiscoveredSkill | undefined> {
-	for (const root of skillRootsOf(roots)) {
-		const match = (await scanSkillRoot(root, fileService)).find(skill => skill.name === name)
+	return findInRoots(name, skillRootsOf(roots), fileService)
+}
+
+/**
+ * The file for a role name, from `.void/roles` in the same two roots.
+ *
+ * A role is one flat `<name>.md` (a directory bundle is tolerated because the scan
+ * is shared with skills, but nothing documents it), and workspace shadows global.
+ */
+export async function findRoleByName(name: string, roots: SkillRoots, fileService: IFileService): Promise<DiscoveredSkill | undefined> {
+	return findInRoots(name, rootsOf(roots, 'roles'), fileService)
+}
+
+async function findInRoots(name: string, roots: readonly URI[], fileService: IFileService): Promise<DiscoveredSkill | undefined> {
+	for (const root of roots) {
+		const match = (await scanSkillRoot(root, fileService)).find(entry => entry.name === name)
 		if (match) return match
 	}
 	return undefined

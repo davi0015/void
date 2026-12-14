@@ -38,6 +38,19 @@ export type RunSubagentRequest = {
 	 * the parent believing a sweep ran cheap when it did not.
 	 */
 	model?: string
+	/**
+	 * The reasoning level to run that model with, one of the values it exposes
+	 * (`effort_slider` levels such as "low", "high"). Absent means the model's default.
+	 * Supplied, it must be a level that model lists or the spawn is refused: silently
+	 * ignoring it would leave the parent believing a run was configured.
+	 */
+	reasoningEffort?: string
+	/**
+	 * Persona for the child, a role name from `.void/roles` (workspace shadows the user's
+	 * home). Absent means the child inherits the parent's role, which is what a fan-out of
+	 * the same work wants. Supplied, it must resolve or the spawn is refused.
+	 */
+	role?: string
 }
 
 /**
@@ -100,6 +113,8 @@ export interface IDelegationService {
 	 * returned promise.
 	 */
 	startSubagent(request: RunSubagentRequest): StartedSubagent
+	/** Every role a child may be given, so a caller can refuse a name it cannot resolve. */
+	listRoles(): Promise<{ name: string, description: string }[]>
 
 	/**
 	 * Give an existing child another instruction and run it again.

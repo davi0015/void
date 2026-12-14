@@ -33,6 +33,8 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 		alias: { description: `A short name for this child, unique among the children you spawn, e.g. "tester" or "reviewer". At most ${ALIAS_MAX_CHARS} characters.` },
 		task: { description: 'The complete instruction for the child. It is the only thing the child receives, so make it self-contained: the goal, the files or commands to start from, and exactly what to report back.' },
 		model: { description: 'Optional. The model to run this child on, as "provider/model" (e.g. "anthropic/claude-sonnet-4"). Omit to run on your own model. An unavailable model is refused, and the error lists the models that exist.' },
+		reasoning_effort: { description: 'Optional. The reasoning level to run that model with, one of the levels it exposes (e.g. "low", "high"). Omit for the model\'s default. A level the model does not list is refused, and the error names the levels it has.' },
+		role: { description: 'Optional. The persona this child runs with, a role name from the workspace\'s `.void/roles` or the user\'s `.void/roles`. Omit and the child inherits your role. An unknown role is refused, and the error lists the roles that exist.' },
 	},
 	// Delegating needs no approval: the child's own tool calls are gated by its own
 	// permission mode, which is yours (section 5 of the design). Asking the user to approve
@@ -49,10 +51,12 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 			throw new Error('task must be the instruction for the child to carry out. The child starts with an empty context, so it receives nothing else.')
 		}
 		const model = typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : null
-		return { alias, task, model }
+		const reasoningEffort = typeof raw.reasoning_effort === 'string' && raw.reasoning_effort.trim() ? raw.reasoning_effort.trim() : null
+		const role = typeof raw.role === 'string' && raw.role.trim() ? raw.role.trim() : null
+		return { alias, task, model, reasoning_effort: reasoningEffort, role }
 	},
 
-	callTool: async ({ alias, task, model }, ctx, threadId, toolCallId) => {
+	callTool: async ({ alias, task, model, reasoning_effort, role }, ctx, threadId, toolCallId) => {
 		// Resolved here rather than injected into `ToolCtx` because the delegation
 		// service needs the chat service, and `ToolCtx` is assembled by the tools
 		// service that the chat service is itself built with. `common/delegationService.ts`
@@ -62,7 +66,17 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 		// Creation happens synchronously inside this call and throws when the child
 		// must not exist, which `_runToolCall` turns into an ordinary tool error the
 		// model can read and correct.
-		const { childThreadId, result } = delegationService.startSubagent({ parentThreadId: threadId, toolCallId, alias, task, model: model ?? undefined })
+		// A role is refused rather than ignored, like the model: a child that quietly ran on
+		// the built-in persona would look configured and not be. The level itself is checked
+		// by the service, which is where the resolved model is known.
+		if (role) {
+			const roles = await delegationService.listRoles()
+			if (!roles.some(known => known.name === role)) {
+				throw new Error(`role "${role}" is not defined, so the subagent was not started. ${roles.length > 0 ? `Available roles: ${roles.map(known => known.name).join(', ')}.` : 'No roles are defined; add <name>.md under .void/roles in the workspace, or under .void/roles in the user home.'}`)
+			}
+		}
+
+		const { childThreadId, result } = delegationService.startSubagent({ parentThreadId: threadId, toolCallId, alias, task, model: model ?? undefined, reasoningEffort: reasoning_effort ?? undefined, role: role ?? undefined })
 
 		// Deliberately not awaited, and no `interruptTool`: stopping this turn must not stop
 		// the child. The run records its own outcome on the thread when it settles, which is
@@ -73,8 +87,8 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 		return { result: { childThreadId, alias, status: 'running' as const } }
 	},
 
-	stringOfResult: ({ alias, model }, result) =>
-		`Started a subagent named "${alias}" (id ${result.childThreadId})${model ? ` on ${model}` : ''}. It runs in its own thread with a fresh context, beside this conversation.\nCall collect_subagent with "${result.childThreadId}" (or "${alias}") when you need its report; list_children shows its status; cancel_subagent stops it if the work is no longer needed.`,
+	stringOfResult: ({ alias, model, reasoning_effort, role }, result) =>
+		`Started a subagent named "${alias}" (id ${result.childThreadId})${model ? ` on ${model}` : ''}${reasoning_effort ? ` at ${reasoning_effort} reasoning` : ''}${role ? ` with the "${role}" role` : ''}. It runs in its own thread with a fresh context, beside this conversation.\nCall collect_subagent with "${result.childThreadId}" (or "${alias}") when you need its report; list_children shows its status; cancel_subagent stops it if the work is no longer needed.`,
 
 	title: { done: 'Delegated', proposed: 'Delegate task', running: 'Starting subagent' },
 }
