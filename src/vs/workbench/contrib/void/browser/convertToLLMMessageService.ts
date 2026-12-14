@@ -10,6 +10,8 @@ import { IEditorService } from '../../../services/editor/common/editorService.js
 import { ChatMessage, CompactionInfo } from '../common/chatThreadServiceTypes.js';
 import { getIsReasoningEnabledState, getReservedOutputTokenSpace, getModelCapabilities } from '../common/modelCapabilities.js';
 import { snapToLegalBoundary } from '../common/compactionBoundary.js';
+import { formatDelegationOptions, type DelegationModelOption } from '../common/delegationOptions.js';
+import { isToolAvailableInChatMode } from '../common/toolsServiceTypes.js';
 import { formatSkillsIndex, skillBodyOf } from '../common/skills.js';
 import { discoverRoles, discoverSkills, findRoleByName } from './tools/skillDiscovery.js';
 import { reParsedToolXMLString, chat_systemMessage, chat_volatileContext, type VolatileSubagent } from '../common/prompt/prompts.js';
@@ -1161,6 +1163,36 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 	 * every request.
 	 */
 	/**
+	 * The models a delegation may route a child to, with the reasoning levels each exposes.
+	 *
+	 * The same source the chat's model dropdown reads (`settingsOfProvider` filtered by
+	 * `isHidden`, plus the model capabilities that decide whether a level slider exists),
+	 * so the list the agent is offered and the list the user sees cannot drift.
+	 */
+	private _delegationModelOptions(): DelegationModelOption[] {
+		const state = this.voidSettingsService.state
+		const currentSelection = state.modelSelectionOfFeature['Chat']
+		const models: DelegationModelOption[] = []
+		for (const [providerName, provider] of Object.entries(state.settingsOfProvider)) {
+			if (!provider) continue
+			for (const model of provider.models) {
+				if (model.isHidden) continue
+				const capabilities = getModelCapabilities(providerName as ModelSelection['providerName'], model.modelName, state.overridesOfModel)
+				const reasoning = capabilities.reasoningCapabilities
+				const slider = reasoning ? reasoning.reasoningSlider : undefined
+				const sliderValues = slider && slider.type === 'effort_slider' ? [...slider.values] : []
+				models.push({
+					id: `${providerName}/${model.modelName}`,
+					levels: sliderValues,
+					...(slider && slider.type === 'effort_slider' ? { defaultLevel: slider.default } : {}),
+					...(currentSelection && currentSelection.providerName === providerName && currentSelection.modelName === model.modelName ? { isDefault: true } : {}),
+				})
+			}
+		}
+		return models
+	}
+
+	/**
 	 * Every selectable role, workspace ones shadowing the user's by name.
 	 *
 	 * Used by the picker and by `run_subagent`, which refuses a role it cannot find
@@ -1259,13 +1291,13 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 	// `generateChatVolatileContext` and baked into the user message at storage time
 	// by the chat thread creation path — that keeps historical turns byte-identical
 	// across requests so the provider's prefix cache stays warm.
-	private _generateChatSystemMessage = (chatMode: ChatMode, specialToolFormat: 'openai-style' | 'anthropic-style' | 'gemini-style' | undefined, rolePersona?: string) => {
+	private _generateChatSystemMessage = (chatMode: ChatMode, specialToolFormat: 'openai-style' | 'anthropic-style' | 'gemini-style' | undefined, rolePersona?: string, delegationOptions?: string) => {
 		const mcpTools = this.mcpService.getMCPTools()
 		// When the provider supports native tool calling (specialToolFormat set),
 		// tools are sent via the provider's API and should NOT be embedded in the
 		// system prompt. Otherwise, tool definitions are embedded as XML.
 		const tools = specialToolFormat ? undefined : availableTools(chatMode, mcpTools)
-		return chat_systemMessage({ chatMode, tools, rolePersona })
+		return chat_systemMessage({ chatMode, tools, rolePersona, delegationOptions })
 	}
 
 	private async _getDirectoryPaths(): Promise<string[]> {
@@ -1483,7 +1515,13 @@ class ConvertToLLMMessageService extends Disposable implements IConvertToLLMMess
 		// Read fresh on every request: switching a role mid-chat is a deliberate act and
 		// has to change the prompt on the next message, not at the next compaction.
 		const rolePersona = roleName ? await this._rolePersonaOf(roleName) : undefined
-		const fullSystemMessage = this._generateChatSystemMessage(chatMode, specialToolFormat, rolePersona)
+		// What a delegation may name, offered only where the tool exists: the level and role
+		// arguments are refused when unknown, so the agent has to be told the options rather
+		// than discovering them one failed call at a time.
+		const delegationOptions = isToolAvailableInChatMode('run_subagent', chatMode)
+			? formatDelegationOptions(this._delegationModelOptions(), await this.listRoles())
+			: undefined
+		const fullSystemMessage = this._generateChatSystemMessage(chatMode, specialToolFormat, rolePersona, delegationOptions)
 		const systemMessage = disableSystemMessage ? '' : fullSystemMessage;
 
 		const modelSelectionOptions = this.voidSettingsService.state.optionsOfModelSelection['Chat'][modelSelection.providerName]?.[modelSelection.modelName]

@@ -327,7 +327,7 @@ const modeHasTools = (mode: ChatMode) => levelOfChatMode[mode] >= levelOfChatMod
 const modeCanAct = (mode: ChatMode) => levelOfChatMode[mode] >= levelOfChatMode['agent']
 
 
-export const chat_systemMessage = ({ chatMode: mode, tools, rolePersona }: Pick<ChatPromptContext, 'chatMode' | 'tools'> & { rolePersona?: string }) => {
+export const chat_systemMessage = ({ chatMode: mode, tools, rolePersona, delegationOptions }: Pick<ChatPromptContext, 'chatMode' | 'tools'> & { rolePersona?: string, delegationOptions?: string }) => {
 	const builtInPersona = `You are a pragmatic senior software engineer working as the user's pair-programmer in a code editor.`
 
 	// A role replaces the persona and nothing else. The mode instruction below, the tool
@@ -532,6 +532,9 @@ ${details.map((d, i) => `${i + 1}. ${d}`).join('\n\n')}`)
 	ansStrs.push(header)
 	ansStrs.push(importantDetails)
 	if (toolDefinitions) ansStrs.push(toolDefinitions)
+	// The catalogue of what `run_subagent` accepts. Only a mode that can call the tool
+	// is given it, so a child one rung down is not told about options it cannot use.
+	if (delegationOptions) ansStrs.push(delegationOptions)
 
 	const fullSystemMsgStr = ansStrs
 		.join('\n\n\n')

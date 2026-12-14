@@ -162,4 +162,70 @@ describe('subagent options', () => {
 			)
 		})
 	})
+
+	test('the delegating prompt lists the models, levels and roles, and a child is not given the list', async (t) => {
+		await h.withScenario('subagent-options/catalogue', async (s) => {
+			seedRole(s.dirs.workspacePath)
+			await h.ensureModelSelection(s.page)
+			assert.ok(await setOrchestrator(s.page), 'fixture: the run must be in orchestrator mode for a delegation')
+
+			// A model the fixture knows is in the settings list: the catalogue reads what the
+			// user's dropdown reads, and in a test profile that list is the static defaults.
+			// Selected as the chat model too, so the "current model" mark is exercised.
+			const seededModel = await s.page.evaluate(() => {
+				const settings = globalThis.__voidChatThreadService._settingsService
+				const provider = settings.state.settingsOfProvider.ollama
+				const modelName = 'catalog-probe-model'
+				if (!provider.models.some(m => m.modelName === modelName)) {
+					provider.models.push({ modelName, type: 'custom', isHidden: false })
+				}
+				settings.state.modelSelectionOfFeature['Chat'] = { providerName: 'ollama', modelName }
+				return modelName
+			})
+
+			// A plain turn first, so the delegating prompt is captured without a child in flight.
+			await h.stubLLM(s.page, 'ok')
+			await s.page.evaluate(async () => {
+				const svc = globalThis.__voidChatThreadService
+				await svc.addUserMessageAndStreamResponse({ userMessage: 'what can I delegate', threadId: svc.state.currentThreadId })
+			})
+			await h.waitForRunEnd(s.page)
+
+			const parentRequest = await s.page.evaluate(() => {
+				const requests = globalThis.__voidLLMRequests ?? []
+				const hit = requests.find(request => request.chatMode === 'orchestrator')
+				return hit ? JSON.stringify(hit) : null
+			})
+			assert.ok(parentRequest, 'fixture: the orchestrator request was not captured')
+			t.diagnostic(`catalogue present: ${parentRequest.includes('DELEGATION OPTIONS')}`)
+
+			h.assertPersistence('the delegating prompt carries the delegation options', parentRequest.includes('DELEGATION OPTIONS'), { subject: true })
+			// The model the fixture seeded is listed and marked as the chat's current one.
+			assert.ok(parentRequest.includes(`ollama/${seededModel}`), 'a configured model must be listed by "provider/model"')
+			assert.ok(parentRequest.includes("the chat's current model"), 'the selected model must be marked as the current one')
+			// A role with no description is still listed.
+			assert.ok(parentRequest.includes('- reviewer'), 'a role with no description must still be listed')
+
+			// A child cannot delegate, so it is not told about options it cannot use.
+			await sendWithToolCall(s.page, {
+				message: 'spawn a reviewer',
+				text: 'child finished',
+				tool: { name: 'run_subagent', rawParams: { alias: 'rev', task: 'TASK-CATALOGUE review the diff', role: 'reviewer' } },
+			})
+			const childRequest = await (async () => {
+				const deadline = Date.now() + 20000
+				for (;;) {
+					const found = await s.page.evaluate(() => {
+						const requests = globalThis.__voidLLMRequests ?? []
+						const child = requests.find(request => request.chatMode === 'agent' && JSON.stringify(request).includes('TASK-CATALOGUE'))
+						return child ? JSON.stringify(child) : null
+					})
+					if (found || Date.now() > deadline) return found
+					await h.sleep(200)
+				}
+			})()
+			assert.ok(childRequest, 'fixture: the child request was not captured')
+			assert.ok(!childRequest.includes('DELEGATION OPTIONS'), 'control: a child cannot delegate, so its prompt must not offer delegation options')
+		})
+	})
 })
