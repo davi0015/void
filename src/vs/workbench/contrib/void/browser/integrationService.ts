@@ -40,6 +40,7 @@ import { generateUuid } from '../../../../base/common/uuid.js'
 import { URI } from '../../../../base/common/uri.js'
 
 import { IChatThreadService, QueuedMessage } from './chatThreadService.js'
+import { isChildThread } from '../common/childThreadLinkage.js'
 import { ToolMessage } from '../common/chatThreadServiceTypes.js'
 import { BuiltinToolCallParams, BuiltinToolName, BuiltinToolResultType, ToolName } from '../common/toolsServiceTypes.js'
 import { LLMUsage } from '../common/sendLLMMessageTypes.js'
@@ -318,6 +319,13 @@ class IntegrationService extends Disposable implements IIntegrationService {
 				// the proxy created (or re-confirmed) an external conversation for
 				// an existing thread — fill the session mirror, then deliver any
 				// final that was held while the conversation was being minted
+				if (isChildThread(this._chatThreadService.state.allThreads[p.threadId])) {
+					// a subagent thread that was (wrongly) minted before child
+					// threads were excluded — drop the binding instead of
+					// resurrecting it on every proxy pre-warm
+					console.log(`[integration] ignoring conversationBound for child thread ${p.threadId}`)
+					return
+				}
 				this._threadIdOfConversationKey.set(p.conversationKey, p.threadId)
 				this._conversationKeyOfThreadId.set(p.threadId, p.conversationKey)
 				// the scan floor is set lazily on the thread's next stream
@@ -349,8 +357,8 @@ class IntegrationService extends Disposable implements IIntegrationService {
 				// carries its remembered threadId so this works right after an app
 				// restart, when the session mirror is empty (pre-warm path).
 				let threadId = this._threadIdOfConversationKey.get(p.conversationKey)
-				if (threadId === undefined
-					&& this._chatThreadService.state.allThreads[p.threadId] !== undefined) {
+				const candidate = this._chatThreadService.state.allThreads[p.threadId]
+				if (threadId === undefined && candidate !== undefined && !isChildThread(candidate)) {
 					// adopt the proxy's durable binding
 					threadId = p.threadId
 					this._bind(p.conversationKey, threadId)
@@ -378,10 +386,15 @@ class IntegrationService extends Disposable implements IIntegrationService {
 			return threadId
 		}
 
-		// adopt the proxy's durable binding if the thread still exists
-		if (rememberedThreadId !== undefined && this._chatThreadService.state.allThreads[rememberedThreadId] !== undefined) {
-			this._bind(conversationKey, rememberedThreadId)
-			return rememberedThreadId
+		// adopt the proxy's durable binding if the thread still exists and is
+		// a top-level chat — a binding that names a subagent thread is stale
+		// proxy state and must not become a conversation
+		if (rememberedThreadId !== undefined) {
+			const remembered = this._chatThreadService.state.allThreads[rememberedThreadId]
+			if (remembered !== undefined && !isChildThread(remembered)) {
+				this._bind(conversationKey, rememberedThreadId)
+				return rememberedThreadId
+			}
 		}
 
 		// otherwise create a fresh thread in the current workspace — without
@@ -468,6 +481,10 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	// -------------------------------------------------- outbound (threads → proxy)
 
 	private _onStreamState(threadId: string): void {
+		// child threads are subagent working context — never mirrored. Without
+		// this, every subagent turn end (unbound) would mint its own external
+		// conversation via auto-mirror and post its narration there.
+		if (isChildThread(this._chatThreadService.state.allThreads[threadId])) return
 		const conversationKey = this._conversationKeyOfThreadId.get(threadId)
 
 		const s = this._chatThreadService.streamState[threadId]
