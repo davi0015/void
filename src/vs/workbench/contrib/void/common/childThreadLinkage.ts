@@ -145,6 +145,8 @@ export type ChildThreadSummary = {
 	alias: string | null
 	/** True while the child's run is going, false once it has settled or never ran. */
 	running: boolean
+	/** Hidden from `list_children` unless it asks for archived children. */
+	archived: boolean
 	/** How the last run ended. Absent on a child that has not finished a run yet. */
 	resultStatus?: SubagentStatus
 	task: string

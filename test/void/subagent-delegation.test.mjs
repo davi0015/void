@@ -1571,4 +1571,55 @@ describe('subagent delegation', () => {
 			assert.equal((head.first.match(/<wake/g) ?? []).length, 1, 'exactly one report block')
 		})
 	})
+
+	test('archiving hides a finished child from the listing, and a running one is refused', async (t) => {
+		await h.withScenario('subagent/archive', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: 'solo', task: 'TASK-ARCHIVE', toolId: 'call-archive-spawn' })
+			assert.equal(spawned.rowType, 'success', `spawn failed: ${JSON.stringify(spawned)}`)
+
+			const archive = (id) => s.page.evaluate(async ({ threadId, id }) => {
+				const svc = globalThis.__voidChatThreadService
+				await svc._runToolCall(threadId, 'archive_subagent', 'call-archive-' + id, undefined, {
+					preapproved: false,
+					unvalidatedToolParams: { alias: 'solo' },
+				})
+				const row = svc.state.allThreads[threadId].messages.find(m => m.id === 'call-archive-' + id)
+				return { type: row?.type, content: row?.content ?? '' }
+			}, { threadId: parent.id, id })
+
+			// Running: refused, and the child stays listed.
+			const refused = await archive('running')
+			assert.equal(refused.type, 'tool_error', `a running child was archived: ${JSON.stringify(refused)}`)
+			assert.match(refused.content, /still running/, 'the refusal does not say why')
+			let listed = await s.page.evaluate((id) => globalThis.__voidChatThreadService.listChildThreads(id).map(c => c.alias), parent.id)
+			assert.deepEqual(listed, ['solo'], 'the running child must still be listed')
+
+			// Settle it, then archive: the default listing loses it, includeArchived finds it.
+			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-ARCHIVE')), 'the child was never held')
+			await waitFor(async () => s.page.evaluate((id) => globalThis.__voidChatThreadService.listChildThreads(id).every(c => !c.running), parent.id), { tries: 200, ms: 100 })
+
+			const archived = await archive('done')
+			assert.equal(archived.type, 'success', `archive failed: ${JSON.stringify(archived)}`)
+			listed = await s.page.evaluate((id) => globalThis.__voidChatThreadService.listChildThreads(id).map(c => c.alias), parent.id)
+			assert.deepEqual(listed, [], 'an archived child must not appear in the default listing')
+			const withArchived = await s.page.evaluate((id) => globalThis.__voidChatThreadService.listChildThreads(id, { includeArchived: true }).map(c => ({ alias: c.alias, archived: c.archived })), parent.id)
+			assert.deepEqual(withArchived, [{ alias: 'solo', archived: true }], 'includeArchived must return it, flagged')
+
+			// And the listing tool says the same thing through its own flag.
+			const viaTool = await s.page.evaluate(async (threadId) => {
+				const svc = globalThis.__voidChatThreadService
+				await svc._runToolCall(threadId, 'list_children', 'call-list-default', undefined, { preapproved: false, unvalidatedToolParams: {} })
+				await svc._runToolCall(threadId, 'list_children', 'call-list-archived', undefined, { preapproved: false, unvalidatedToolParams: { include_archived: true } })
+				const a = svc.state.allThreads[threadId].messages.find(m => m.id === 'call-list-default')
+				const b = svc.state.allThreads[threadId].messages.find(m => m.id === 'call-list-archived')
+				return { dflt: a?.result?.children?.length ?? -1, all: b?.result?.children?.length ?? -1 }
+			}, parent.id)
+			t.diagnostic(`list_children: default=${viaTool.dflt} archived=${viaTool.all}`)
+			assert.equal(viaTool.dflt, 0, 'list_children must hide the archived child by default')
+			assert.equal(viaTool.all, 1, 'list_children with include_archived must show it')
+		})
+	})
 })

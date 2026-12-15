@@ -109,13 +109,18 @@ export const listChildrenToolCore: ToolDefinitionCore<'list_children'> = {
 Use this when you need a handle you no longer have: a long conversation can be summarised, and a summary does not carry the ids from earlier tool results. Nothing is lost — the children are still there, and this reads them back from where they are recorded.
 
 It takes no arguments and does not wait for anything. Each entry gives the \`child_thread_id\` to pass to \`send_message\`, the alias you coined, whether it is still working, and whether its last run finished (\`done\`) or stopped for a reason worth reading. For a running child it also says what it is doing now — \`now: run_command — npm test (12s)\` — so a child on the wrong path can be redirected instead of waited on; \`model:\` names the model its last run used.`,
-	params: {},
+	params: {
+		include_archived: { description: 'Also list subagents you have archived. Omitted or false lists only the ones still on the board.' },
+	},
 	approvalType: undefined,
 
-	validateParams: () => ({}),
+	validateParams: (raw: RawToolParamsObj) => {
+		const value = raw.include_archived as unknown
+		return { includeArchived: value === true || value === 'true' || value === '1' }
+	},
 
-	callTool: async (_params, ctx, threadId) => {
-		const children = delegationServiceOf(ctx).listChildren(threadId)
+	callTool: async ({ includeArchived }, ctx, threadId) => {
+		const children = delegationServiceOf(ctx).listChildren(threadId, { includeArchived })
 		return { result: { children } }
 	},
 
