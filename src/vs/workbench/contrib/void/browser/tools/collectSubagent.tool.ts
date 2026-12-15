@@ -50,15 +50,15 @@ const singleHandle = (raw: unknown): string[] =>
 
 export const collectSubagentToolCore: ToolDefinitionCore<'collect_subagent'> = {
 	name: 'collect_subagent',
-	description: `Wait for subagents you started and read their reports.
+	description: `Wait for subagents you started or continued and read their reports.
 
-Pass the handles you got from \`run_subagent\` - ids or the aliases you coined - and this waits until they settle, then returns each one's status and, for the settled ones, their report. A child that is still running after the timeout is reported as \`running\`: you can collect it again later, and nothing is lost when you do.
+Pass the handles you got from \`run_subagent\` or \`send_message\` - ids or the aliases you coined - and this waits until they settle, then returns each one's status and, for the settled ones, their report. A child that is still running after the timeout is reported as \`running\`: you can collect it again later, and nothing is lost when you do.
 
-Use it at the point you actually need the work, not immediately after spawning: the value of a child is that it runs while you do something else. Several children can be collected in one call - that is the fan-out join - and a single child can also be addressed as \`child_thread_id\` or \`alias\`, the same names \`send_message\` and \`cancel_subagent\` take.
+Use it at the point you actually need the work, not immediately after starting or continuing: the value of a child is that it runs while you do something else. Several children can be collected in one call - that is the fan-out join - and a single child can also be addressed as \`child_thread_id\` or \`alias\`, the same names \`send_message\` and \`cancel_subagent\` take.
 
 Statuses: \`done\` (read the report and verify what matters), \`blocked\` (it stopped on an approval nothing could answer - narrow the task or approve it in its transcript), \`error\`, \`cancelled\` (you stopped it), \`interrupted\` (its window closed mid-run), \`rejected\` (something else stopped it; the summary says why).`,
 	params: {
-		children: { description: 'The subagents to join: ids returned by run_subagent (or list_children), or the aliases you coined. Several can be given — comma-separated or as a JSON array.' },
+		children: { description: 'The subagents to join: ids returned by run_subagent or send_message (or list_children), or the aliases you coined. Several can be given — comma-separated or as a JSON array.' },
 		child_thread_id: { description: 'A single child to join, by thread id — the same address `send_message` and `cancel_subagent` take. Use this or `children`, not both.' },
 		alias: { description: 'A single child to join, by the alias you coined — the same address `send_message` and `cancel_subagent` take.' },
 		timeout_seconds: { description: `Optional. How long to wait for them to settle before reporting the ones still running. Default ${DEFAULT_COLLECT_SECONDS}, maximum ${MAX_COLLECT_SECONDS}. Pass 0 to read their status without waiting.` },

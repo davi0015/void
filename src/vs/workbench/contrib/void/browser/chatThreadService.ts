@@ -4130,7 +4130,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._storeThread(child.id, child, true)
 		this._setState({ allThreads: { ...this.state.allThreads, [child.id]: child } })
 
-		return { childThreadId: child.id, result: this._runChildThread(child.id, task, effort ? { reasoningEffort: effort } : undefined) }
+		return { childThreadId: child.id, alias: seed.alias, result: this._runChildThread(child.id, task, effort ? { reasoningEffort: effort } : undefined) }
 	}
 
 	/** Children the manager cancelled explicitly, so the rejected path can say `cancelled`. */
@@ -4156,6 +4156,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * run has produced nothing yet.
 	 */
 	private readonly _collectedChildIds = new Set<string>()
+
+	/**
+	 * Children whose run was started or continued in this renderer.
+	 *
+	 * The automatic report-back is for work that ran here and has a fresh outcome to
+	 * hand back. A child from an earlier window reads `interrupted` and is already
+	 * named in the volatile context; it must not attach itself to a later fan-out's
+	 * wake.
+	 */
+	private readonly _sessionChildIds = new Set<string>()
 
 	collectSubagents(request: CollectSubagentsRequest): { promise: Promise<CollectedSubagent[]>, interrupt: () => void } {
 		// Resolution is synchronous and throws, so a bad handle is an ordinary tool error
@@ -4372,6 +4382,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// That is what makes a spawn-and-stop fan-out finish without the user poking it.
 		const uncollected = this._childrenOf(parentThreadId)
 			.filter(child => child.archivedAt === undefined)
+			.filter(child => this._sessionChildIds.has(child.id))
 			.filter(child => !this._collectedChildIds.has(child.id))
 			.map(child => ({
 				alias: child.alias ?? '',
@@ -4523,12 +4534,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// A running child cannot be steered yet: the message would either queue behind the
 		// current turn or start a second run on the same thread, and neither is what
 		// "continue this child" means. Refusing says so; steering between its tool calls is
-		// M4, and a queue nothing reads would be worse than the refusal.
-		if (this.streamState[child.id]?.isRunning !== undefined) {
+		// M4, and a queue nothing reads would be worse than the refusal. `_runningChildIds`
+		// covers the window between this return and the child's first stream state.
+		if (this._statusOfChild(child) === 'running' || this.streamState[child.id]?.isRunning !== undefined) {
 			throw new Error(`"${child.alias ?? child.id}" is still running, so there is no idle turn to continue. Collect it with collect_subagent, or cancel_subagent first if the work is no longer wanted.`)
 		}
 
-		return { childThreadId: child.id, result: this._runChildThread(child.id, message) }
+		return { childThreadId: child.id, alias: child.alias ?? '', result: this._runChildThread(child.id, message) }
 	}
 
 
@@ -4627,6 +4639,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Recorded before the first await, so a collect dispatched in the same tick as the
 		// spawn sees `running` rather than a child with no run at all.
 		this._runningChildIds.add(childThreadId)
+		this._sessionChildIds.add(childThreadId)
 		this._collectedChildIds.delete(childThreadId)
 		const runSelection = this._threadModelSelection(childThreadId)
 		if (runSelection) this._recordChildRunModel(childThreadId, runSelection)
@@ -6902,6 +6915,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._stepStartedAtOfThreadId.delete(threadId)
 		this._pendingWakesOfThreadId.delete(threadId)
 		this._startingNextTurnOfThreadId.delete(threadId)
+		this._sessionChildIds.delete(threadId)
+		this._collectedChildIds.delete(threadId)
 		const throttleEntry = this._streamTextThrottle.get(threadId)
 		if (throttleEntry) {
 			throttleEntry.scheduler.dispose()

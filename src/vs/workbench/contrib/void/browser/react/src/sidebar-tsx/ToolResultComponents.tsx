@@ -16,7 +16,7 @@ import { ChatMessage, ToolMessage } from '../../../../common/chatThreadServiceTy
 import type { CollectedSubagent } from '../../../../common/toolsServiceTypes.js'
 import { approvalIsWorkspaceScoped, approvalTypeOfBuiltinToolName, BuiltinToolCallParams, BuiltinToolName, effectiveAutoApproveMode, LintErrorItem, ToolCallParams, ToolName } from '../../../../common/toolsServiceTypes.js';
 import { Edit } from '../../../../common/editCodeServiceTypes.js';
-import type { SubagentOutcome } from '../../../../common/childThreadLinkage.js';
+
 import type { WakeRuleView } from '../../../../common/wakeRules.js';
 import { builtinToolNames, isABuiltinToolName, MAX_FILE_CHARS_PAGE, DEFAULT_TERMINAL_TIMEOUT_SECONDS, MAX_TERMINAL_TIMEOUT_SECONDS } from '../../../../common/prompt/prompts.js';
 import { CopyButton, EditToolAcceptRejectButtonsHTML, useEditToolStreamState } from '../markdown/ApplyBlockHoverButtons.js';
@@ -1127,43 +1127,6 @@ export const MCPToolWrapper = ({ toolMessage }: WrapperProps<string>) => {
 
 export type ResultWrapper<T extends ToolName> = (props: WrapperProps<T>) => React.ReactNode
 
-/**
- * The body a delegation result renders, shared by `run_subagent` and `send_message`.
- *
- * Both report the same contract — a status, a capped summary, the files the child
- * changed — so splitting them into two renderings would only be a way to let them
- * drift. A status other than `done` is shown and the header is coloured as an error
- * by the caller: the tool call succeeded, but "the child stopped to ask for
- * permission" is not a success to the reader.
- */
-const SubagentReportChildren = ({ result }: { result: SubagentOutcome }) => {
-	const accessor = useAccessor()
-	const chatThreadsService = accessor.get('IChatThreadService')
-
-	return (
-		<div className='flex flex-col gap-1'>
-			{result.status !== 'done' && (
-				<div className='text-xs text-void-warning'>Stopped: {result.status}</div>
-			)}
-			<SmallProseWrapper>
-				<ChatMarkdownRender string={result.summary} chatMessageLocation={undefined} isApplyEnabled={false} />
-			</SmallProseWrapper>
-			{result.filesTouched.length > 0 && (
-				<div className='text-xs text-void-fg-4'>Changed: {result.filesTouched.join(', ')}</div>
-			)}
-			{/* The child's conversation is a real thread, stored like any other — the row's
-			    value is that a reader can check *why* the child concluded what it did
-			    without that reasoning having to sit in the parent's context. */}
-			<button
-				className='self-start text-xs text-void-fg-4 underline decoration-dotted hover:text-void-fg-1'
-				onClick={() => chatThreadsService.switchToThread(result.childThreadId)}
-				title={"Open the subagent's own conversation. It is a normal thread; your context never saw it."}
-			>
-				Open transcript
-			</button>
-		</div>
-	)
-}
 
 /**
  * What the child is doing right now, in the words the transcript already uses for a tool
@@ -2242,6 +2205,7 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 			const byId = useChatThread(params?.childThreadId ?? '')
 			const child = byAlias ?? byId
 			const openChild = child ? () => { void chatThreadService.switchToThread(child.id) } : undefined
+			const status = subagentStatusOf(child)
 
 			if (toolMessage.type === 'tool_request' || toolMessage.type === 'running_now') {
 				return <ToolHeaderWrapper
@@ -2251,21 +2215,17 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 					desc2={openChild ? 'View' : undefined}
 					desc2OnClick={openChild}
 					icon={icon}
+					status={status}
 				/>
 			}
 
-			const result = toolMessage.type === 'success' ? toolMessage.result : undefined
-			const isError = toolMessage.type === 'tool_error' || (result !== undefined && result.status !== 'done')
+			// Like a spawn, the result is a handle, not a report: the report arrives on
+			// collect_subagent or the automatic wake, so this row has no body.
+			const isError = toolMessage.type === 'tool_error'
 			const isRejected = toolMessage.type === 'rejected'
 			const componentParams: ToolHeaderParams = {
 				title, desc1, desc1Info, isError, icon, isRejected,
-				desc2: openChild ? 'View' : undefined, desc2OnClick: openChild,
-			}
-
-			if (result) {
-				componentParams.bottomChildren = <BottomChildren title='Subagent reply' defaultOpen={result.status !== 'done'}>
-					<SubagentReportChildren result={result} />
-				</BottomChildren>
+				desc2: openChild ? 'View' : undefined, desc2OnClick: openChild, status,
 			}
 
 			return <ToolHeaderWrapper {...componentParams} />
