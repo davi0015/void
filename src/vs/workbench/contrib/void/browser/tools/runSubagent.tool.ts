@@ -88,7 +88,7 @@ Returns \`{ childThreadId, alias, status: "running" }\`. Several \`run_subagent\
 	},
 
 	stringOfResult: ({ alias, model, reasoning_effort, role }, result) =>
-		`Started a subagent named "${alias}" (id ${result.childThreadId})${model ? ` on ${model}` : ''}${reasoning_effort ? ` at ${reasoning_effort} reasoning` : ''}${role ? ` with the "${role}" role` : ''}. It runs in its own thread with a fresh context, beside this conversation.\nCall collect_subagent with "${result.childThreadId}" (or "${alias}") when you need its report; list_children shows its status; cancel_subagent stops it if the work is no longer needed.`,
+		`Started a subagent named "${alias}" (id ${result.childThreadId})${model ? ` on ${model}` : ''}${reasoning_effort ? ` at ${reasoning_effort} reasoning` : ''}${role ? ` with the "${role}" role` : ''}. It runs in its own thread with a fresh context, beside this conversation.\nCall collect_subagent with "${result.childThreadId}" (or "${alias}") only when you need one report sooner — when every subagent of a thread has settled, a turn starts by itself carrying their reports; list_children shows its status; cancel_subagent stops it if the work is no longer needed.`,
 
 	title: { done: 'Delegated', proposed: 'Delegate task', running: 'Starting subagent' },
 }
