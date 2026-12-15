@@ -43,6 +43,8 @@ export type ToolHeaderParams = {
 	desc1: React.ReactNode;
 	desc1OnClick?: () => void;
 	desc2?: React.ReactNode;
+	/** A one-word state shown before `desc2` (running / done / failed), as a dot and a word. */
+	status?: { label: string, tone: 'running' | 'done' | 'warn' };
 	isError?: boolean;
 	info?: string;
 	desc1Info?: string;
@@ -64,6 +66,7 @@ export const ToolHeaderWrapper = ({
 	desc1OnClick,
 	desc1Info,
 	desc2,
+	status,
 	numResults,
 	hasNextPage,
 	children,
@@ -162,9 +165,21 @@ export const ToolHeaderWrapper = ({
 							data-tooltip-content={'Canceled'}
 							data-tooltip-place='top'
 						/>}
-						{desc2 && <span className="text-void-fg-4 text-xs" onClick={desc2OnClick}>
-							{desc2}
-						</span>}
+						{status && (
+	<span
+		data-void-subagent-status={status.label}
+		className={`flex items-center gap-1 text-xs ${status.tone === 'running' ? 'text-void-fg-4' : status.tone === 'done' ? 'text-green-500' : 'text-void-warning'}`}
+	>
+		<span className={`size-1.5 rounded-full ${status.tone === 'running' ? 'bg-blue-500 animate-pulse' : status.tone === 'done' ? 'bg-green-500' : 'bg-yellow-500'}`} />
+		{status.label}
+	</span>
+)}
+{desc2 && <span
+	className={`text-void-fg-4 text-xs ${desc2OnClick ? 'cursor-pointer hover:brightness-125 hover:underline transition-all duration-150' : ''}`}
+	onClick={desc2OnClick}
+>
+	{desc2}
+</span>}
 						{numResults !== undefined && (
 							<span className="text-void-fg-4 text-xs ml-auto mr-1">
 								{`${numResults}${hasNextPage ? '+' : ''} result${numResults !== 1 ? 's' : ''}`}
@@ -1150,6 +1165,16 @@ const SubagentReportChildren = ({ result }: { result: SubagentOutcome }) => {
  * the parent's row would spend the parent's context on the transcript delegation exists
  * to keep out of it. One line, then a click.
  */
+/**
+ * The child's state as one word, for the row's badge: `resultStatus` is absent until a run
+ * has finished, which is exactly "still going" for a row that has a child at all.
+ */
+const subagentStatusOf = (child: { resultStatus?: string } | undefined): { label: string, tone: 'running' | 'done' | 'warn' } | undefined => {
+	if (!child) return undefined
+	if (!child.resultStatus) return { label: 'running', tone: 'running' }
+	return { label: child.resultStatus, tone: child.resultStatus === 'done' ? 'done' : 'warn' }
+}
+
 const childActivityOf = (child: { messages?: readonly any[] } | undefined, accessor: any): string | undefined => {
 	const lastTool = child?.messages?.slice().reverse().find((m: any) => m?.role === 'tool')
 	if (!lastTool) return undefined
@@ -2144,6 +2169,7 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 			const alias = (toolMessage.params as { alias?: string } | undefined)?.alias
 			const child = useChildThreadByAlias(threadId, alias)
 			const openChild = child ? () => { void chatThreadService.switchToThread(child.id) } : undefined
+			const status = subagentStatusOf(child)
 
 			if (toolMessage.type === 'tool_request' || toolMessage.type === 'running_now') {
 				// While it runs, the row answers "is it alive, and on what". The task text is
@@ -2156,6 +2182,7 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 					info={(toolMessage.params as { task?: string } | undefined)?.task}
 					desc2={openChild ? 'View' : undefined}
 					desc2OnClick={openChild}
+					status={status}
 					icon={icon}
 				/>
 			}
@@ -2168,7 +2195,7 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 			const isRejected = toolMessage.type === 'rejected'
 			const componentParams: ToolHeaderParams = {
 				title, desc1, desc1Info, isError, icon, isRejected,
-				desc2: openChild ? 'View' : undefined, desc2OnClick: openChild,
+				desc2: openChild ? 'View' : undefined, desc2OnClick: openChild, status,
 			}
 
 			return <ToolHeaderWrapper {...componentParams} />
