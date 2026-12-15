@@ -39,5 +39,12 @@ export default defineConfig({
 	treeshake: true,
 	esbuildOptions(options) {
 		options.outbase = 'src2'  // tries copying the folder hierarchy starting at src2
+		// React's entry picks the dev/production copy with a RUNTIME check of
+		// process.env.NODE_ENV. Without this define, process.env is undefined in
+		// the renderer and every shipped build bundles React's DEVELOPMENT copy —
+		// validatePropertiesInDevelopment / runWithFiberInDEV run on every render,
+		// a large permanent slowdown (visible in unresponsive samples). The define
+		// lets esbuild inline "production" and dead-code-eliminate the dev branches.
+		options.define = { ...options.define, 'process.env.NODE_ENV': '"production"' }
 	}
 })

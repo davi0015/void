@@ -690,6 +690,16 @@ export interface IChatThreadService {
 	readonly cumulativeCompactionThisThreadOfThreadId: { [threadId: string]: CompactionInfo | undefined };
 
 	onDidChangeCurrentThread: Event<void>;
+	/**
+	 * Fires for each thread whose object in `state.allThreads` changed.
+	 *
+	 * `onDidChangeCurrentThread` remains the window-wide "something visible may have
+	 * changed" event: it is skipped for a background child's message/tool write,
+	 * which only the parent's delegation row and running chip read. Per-thread UI
+	 * subscribes here, so one child's write updates that child's readers without
+	 * re-rendering the visible transcript or the rest of the window.
+	 */
+	onDidChangeThread: Event<{ threadId: string }>;
 	onDidChangeStreamState: Event<{ threadId: string }>
 	onDidChangeUnreadThreads: Event<void>;
 	getUnreadThreadIds(): string[];
@@ -917,6 +927,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	// this fires when the current thread changes at all (a switch of currentThread, or a message added to it, etc)
 	private readonly _onDidChangeCurrentThread = new Emitter<void>();
 	readonly onDidChangeCurrentThread: Event<void> = this._onDidChangeCurrentThread.event;
+
+	private readonly _onDidChangeThread = new Emitter<{ threadId: string }>();
+	readonly onDidChangeThread: Event<{ threadId: string }> = this._onDidChangeThread.event;
 
 	private readonly _onDidChangeStreamState = new Emitter<{ threadId: string }>();
 	readonly onDidChangeStreamState: Event<{ threadId: string }> = this._onDidChangeStreamState.event;
@@ -2494,13 +2507,57 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 	// this should be the only place this.state = ... appears besides constructor
 	private _setState(state: Partial<ThreadsState>, doNotRefreshMountInfo?: boolean) {
+		const previousState = this.state
 		const outgoingThreadId = state.currentThreadId !== undefined && state.currentThreadId !== this.state.currentThreadId
 			? this.state.currentThreadId
 			: undefined
 
-		const newState = {
+		const previousThreadId = this.state.currentThreadId
+		const previousCurrentThread = this.state.allThreads[previousThreadId]
+
+		let newState = {
 			...this.state,
 			...state
+		}
+
+		// The mount-info promise speaks for the current thread view's DOM. It has to be
+		// replaced when that view is about to change — the current thread switched, or its
+		// messages changed — and only then. Replacing it on every state write also replaced
+		// the current thread object, so a message appended in a background child re-rendered
+		// the visible (possibly very long) transcript; with six long-running subagents that
+		// was several full transcript renders a second. Fold the fresh mount info into the
+		// state about to be announced instead of writing it through a second _setState, so
+		// one change is one notification and one render.
+		const currentThreadId = newState.currentThreadId
+		const currentThread = newState.allThreads[currentThreadId]
+		const switchedThread = currentThreadId !== previousThreadId
+		const currentMessagesChanged = currentThread !== undefined
+			&& previousCurrentThread !== undefined
+			&& currentThread !== previousCurrentThread
+			&& currentThread.messages !== previousCurrentThread.messages
+		if (!doNotRefreshMountInfo && currentThread
+			&& (switchedThread || currentMessagesChanged || currentThread.state.mountedInfo === undefined)) {
+			let whenMountedResolver: (w: WhenMounted) => void
+			const whenMountedPromise = new Promise<WhenMounted>((res) => whenMountedResolver = res)
+			const mountedInfo = {
+				whenMounted: whenMountedPromise,
+				mountedIsResolvedRef: { current: false },
+				_whenMountedResolver: (w: WhenMounted) => {
+					whenMountedResolver(w)
+					const mountInfo = this.state.allThreads[currentThreadId]?.state.mountedInfo
+					if (mountInfo) mountInfo.mountedIsResolvedRef.current = true
+				},
+			}
+			newState = {
+				...newState,
+				allThreads: {
+					...newState.allThreads,
+					[currentThreadId]: {
+						...currentThread,
+						state: { ...currentThread.state, mountedInfo },
+					},
+				},
+			}
 		}
 
 		this.state = newState
@@ -2516,7 +2573,38 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			this._rememberDraftModelSelectionForThread(outgoingThreadId)
 		}
 
-		this._onDidChangeCurrentThread.fire()
+		// One write can change the object of several threads (or replace the whole map on
+		// load). Tell per-thread listeners about exactly the threads that changed; the
+		// window-wide event is for changes a listed/visible thread can see. A background
+		// child's message or tool write only belongs to the parent's delegation row and
+		// running chip: firing the global event for it re-rendered every subscriber of the
+		// global state (the sidebar root, the thread selector, the composer) although
+		// none of them reads that child. That is the six-subagent freeze. Delegation rows
+		// and the chip now listen to `onDidChangeThread` / useChildThreadActivity, so
+		// they still update; everything else is left untouched.
+		const previousAllThreads = previousState.allThreads
+		const allThreads = this.state.allThreads
+		const changedThreadIds: string[] = []
+		if (allThreads !== previousAllThreads) {
+			for (const id of new Set([...Object.keys(previousAllThreads), ...Object.keys(allThreads)])) {
+				if (previousAllThreads[id] !== allThreads[id]) changedThreadIds.push(id)
+			}
+		}
+		for (const id of changedThreadIds) {
+			this._onDidChangeThread.fire({ threadId: id })
+		}
+		const currentThreadIdAfter = this.state.currentThreadId
+		const windowStateChanged = this.state.currentThreadId !== previousState.currentThreadId
+			|| this.state.pinnedThreadIds !== previousState.pinnedThreadIds
+			|| this.state.currentWorkspaceUri !== previousState.currentWorkspaceUri
+		const listedThreadChanged = changedThreadIds.some(id => {
+			if (id === currentThreadIdAfter) return true
+			const thread = allThreads[id] ?? previousAllThreads[id]
+			return !isChildThread(thread)
+		})
+		if (windowStateChanged || listedThreadChanged) {
+			this._onDidChangeCurrentThread.fire()
+		}
 
 
 		// if we just switched to a thread, update its current stream state if it's not streaming to possibly streaming
@@ -2538,30 +2626,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			}
 
 		}
-
-
-		// if we did not just set the state to true, set mount info
-		if (doNotRefreshMountInfo) return
-
-		let whenMountedResolver: (w: WhenMounted) => void
-		const whenMountedPromise = new Promise<WhenMounted>((res) => whenMountedResolver = res)
-
-		this._setThreadState(threadId, {
-			mountedInfo: {
-				whenMounted: whenMountedPromise,
-				mountedIsResolvedRef: { current: false },
-				_whenMountedResolver: (w: WhenMounted) => {
-					whenMountedResolver(w)
-					const mountInfo = this.state.allThreads[threadId]?.state.mountedInfo
-					if (mountInfo) mountInfo.mountedIsResolvedRef.current = true
-				},
-			}
-		}, true) // do not trigger an update
-
-
-
 	}
-
 
 	private _setStreamState(threadId: string, state: ThreadStreamState[string]) {
 		// Any non-throttled state transition (tool, idle, error, undefined, etc.)
@@ -4536,6 +4601,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		try {
 			return await this._runChildTurn(childThreadId, task, optionsOverride)
 		} finally {
+			// Normally already removed by _finishChild, which is where the run stops
+			// being "in flight" so the child's final state write observes the settled
+			// status. Kept as the safety net for a throw before an outcome was recorded.
 			this._runningChildIds.delete(childThreadId)
 		}
 	}
@@ -4719,6 +4787,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 */
 	private _finishChild(childThreadId: string, status: SubagentStatus, explanation: string): SubagentOutcome {
 		const thread = this.state.allThreads[childThreadId]
+
+		// The child stops being "in flight" when its outcome is recorded, not when the
+		// wrapper returns: a reader woken by the state write below (the running chip, the
+		// parent row) must see the settled status, or it would keep reporting the child
+		// as running until some later, unrelated event happened to re-render it.
+		this._runningChildIds.delete(childThreadId)
 
 		// What the child said it wanted to convey, or its whole final message when it did not
 		// use the format. `reportedSummaryOf` is the contract: a `<report>` block is passed on
