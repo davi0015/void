@@ -1516,6 +1516,12 @@ describe('subagent delegation', () => {
 			t.diagnostic(`running chip: ${JSON.stringify(chip)}`)
 			assert.equal(chip, '1 running', 'the composer must show the running child')
 
+			// The delegation row says the same thing about its own child, next to View: the
+			// row is what a reader scrolls back to, and "finished or not" must not require
+			// opening the child's transcript.
+			const rowRunning = await waitFor(async () => s.page.evaluate(() => !!document.querySelector('[data-void-subagent-status="running"]')), { tries: 100, ms: 100 })
+			assert.ok(rowRunning, 'the subagent row must say the child is running')
+
 			await s.page.evaluate((threadId) => {
 				globalThis.__voidChatThreadService._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' })
 			}, parent.id)
@@ -1534,6 +1540,7 @@ describe('subagent delegation', () => {
 
 			// Settled: the chip is gone, and the row is back to controls only.
 			assert.ok(await waitFor(async () => s.page.evaluate(() => !document.querySelector('[data-void-running-subagents]')), { tries: 100, ms: 100 }), 'the running chip must clear when the child settles')
+			assert.ok(await waitFor(async () => s.page.evaluate(() => !!document.querySelector('[data-void-subagent-status="done"]')), { tries: 100, ms: 100 }), 'the subagent row must say the child finished')
 		})
 	})
 
