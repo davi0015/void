@@ -1734,6 +1734,17 @@ describe('subagent delegation', () => {
 			const rowRunning = await waitFor(async () => s.page.evaluate(() => !!document.querySelector('[data-void-subagent-status="running"]')), { tries: 100, ms: 100 })
 			assert.ok(rowRunning, 'the subagent row must say the child is running')
 
+			// Clicking the composer's running chip views the running child, like the row's View.
+			const childId = spawned.handle?.childThreadId
+			assert.ok(childId, 'the spawn returned no child handle')
+			await s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-running-subagents]')
+				if (el instanceof HTMLElement) el.click()
+			})
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.currentThreadId === id, childId)), 'clicking the running chip did not open the running child')
+			await s.page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), parent.id)
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.currentThreadId === id, parent.id)), 'could not return to the parent chat')
+
 			await s.page.evaluate((threadId) => {
 				globalThis.__voidChatThreadService._setStreamState(threadId, undefined)
 			}, parent.id)
