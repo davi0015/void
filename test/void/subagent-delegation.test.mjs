@@ -116,13 +116,14 @@ async function delegateFrom(page, { threadId, name = 'run_subagent', rawParams, 
 		const delegatingThreadId = threadIdArg ?? svc.state.currentThreadId
 
 		// Since M3 a spawn returns a handle, so the fixture spawns and then collects: the
-		// report still reaches the parent, just through the join rather than the call.
+		// report still reaches the parent, just through the join rather than the call. The
+		// same is true of a continuation since send_message became non-blocking.
 		const spawn = await svc._runToolCall(delegatingThreadId, toolName, id, undefined, {
 			preapproved: false,
 			unvalidatedToolParams: params,
 		})
 		let res = spawn
-		if (toolName === 'run_subagent') {
+		if (toolName === 'run_subagent' || toolName === 'send_message') {
 			const handle = svc.state.allThreads[delegatingThreadId].messages.find(m => m.role === 'tool' && m.id === id)?.result
 			if (handle?.childThreadId) {
 				res = await svc._runToolCall(delegatingThreadId, 'collect_subagent', id + '-collect', undefined, {
@@ -212,6 +213,20 @@ async function waitFor(fn, { tries = 100, ms = 100 } = {}) {
 		await sleep(ms)
 	}
 	return value
+}
+
+/**
+ * True once a settled child's wake has passed the batch window and is waiting to be
+ * delivered — in the special pending list on the fixed build, or in the user queue on
+ * the old build. The second arm is what lets the red phase observe the bug directly.
+ */
+async function wakeIsWaiting(page, parentId) {
+	return waitFor(() => page.evaluate((id) => {
+		const svc = globalThis.__voidChatThreadService
+		const pending = svc._pendingWakesOfThreadId?.get(id)?.length ?? 0
+		const queued = svc.getQueuedMessages(id).some(m => m.userMessage.includes('<wake'))
+		return pending > 0 || queued
+	}, parentId), { tries: 100, ms: 100 })
 }
 
 /**
@@ -478,7 +493,7 @@ describe('subagent delegation', () => {
 		})
 	})
 
-	test('send_message gives the same child a second turn, and its spend rolls up once per turn', async (t) => {
+	test('send_message returns a handle, runs the same child, and its report is collectable', async (t) => {
 		await h.withScenario('subagent/continue', async (s) => {
 			const parent = await scenario(s.page)
 			const first = await delegateFrom(s.page, { threadId: parent.id, alias: ALIAS, task: CHILD_MARKER, toolId: 'call-continue-1' })
@@ -490,39 +505,69 @@ describe('subagent delegation', () => {
 			assert.equal(child.totalTokens, STUB_USAGE.totalTokens, `the child's first turn did not cost ${STUB_USAGE.totalTokens}`)
 			assert.equal(first.delegatingTotalTokens, STUB_USAGE.totalTokens, 'the first turn was not rolled up into the parent')
 
-			// A second turn with a different reply, so the assertions can tell the two apart.
-			await h.stubLLM(s.page, SECOND_REPORT, { usage: STUB_USAGE })
-			const second = await delegateFrom(s.page, {
-				threadId: parent.id,
-				name: 'send_message',
-				rawParams: { alias: ALIAS, child_thread_id: null, message: SECOND_TASK },
-				toolId: 'call-continue-2',
-			})
-			t.diagnostic(`after continue: row=${second.toolRowType}, parentTokens=${second.delegatingTotalTokens}`)
+			// The child's second turn is held open, so a blocking tool could not return.
+			await h.stubLLM(s.page, SECOND_REPORT, { usage: STUB_USAGE, hang: true })
+			const sent = await s.page.evaluate(async ({ threadId, alias, message, id }) => {
+				const svc = globalThis.__voidChatThreadService
+				const started = Date.now()
+				void svc._runToolCall(threadId, 'send_message', id, undefined, {
+					preapproved: false,
+					unvalidatedToolParams: { alias, child_thread_id: null, message },
+				})
+				let row
+				for (let i = 0; i < 60; i++) {
+					await new Promise(r => setTimeout(r, 50))
+					row = svc.state.allThreads[threadId].messages.find(m => m.role === 'tool' && m.id === id)
+					if (row?.type !== 'tool_request' && row?.type !== 'running_now') break
+				}
+				return { ms: Date.now() - started, type: row?.type ?? null, result: row?.result ?? null, content: row?.content ?? '' }
+			}, { threadId: parent.id, alias: ALIAS, message: SECOND_TASK, id: 'call-continue-2' })
+			t.diagnostic(`send_message handle: ${JSON.stringify(sent)}`)
+			assert.equal(sent.type, 'success', `send_message did not return a handle: ${sent.content.slice(0, 300)}`)
+			assert.deepEqual(sent.result, { childThreadId: child.id, alias: ALIAS, status: 'running' }, 'send_message did not return the same handle shape as run_subagent')
+			assert.ok(sent.ms < 3000, `send_message blocked for ${sent.ms} ms`)
 
-			assert.equal(second.toolRowType, 'success', `the continuation failed: ${second.toolRowContent.slice(0, 300)}`)
-			assert.equal(second.children.length, 1, 'sending a message created a second child instead of continuing one')
-			const continued = second.children[0]
+			// The held request proves the child really runs while the parent is elsewhere.
+			assert.ok(await waitFor(() => answerRequestFor(s.page, SECOND_TASK)), 'the continued child never reached its held request')
+			assert.ok(await waitFor(async () => {
+				const state = await childrenState(s.page, parent.id)
+				return state[0]?.resultStatus === 'done' ? state[0] : null
+			}), 'the child did not settle its second turn')
+
+			const continued = (await childrenState(s.page, parent.id))[0]
 			assert.equal(continued.id, child.id, 'the message reached a different child')
-
-			// The same conversation, two entries longer — that is what "the same child"
-			// means, and the first turn's reply has to still be there.
-			assert.deepEqual(continued.roles, ['user', 'assistant', 'user', 'assistant'], `unexpected transcript shape: ${continued.roles.join(',')}`)
-			assert.ok(continued.text.includes(SECOND_REPORT), 'the second reply is not in the child thread')
-			assert.ok(continued.text.includes(CHILD_REPORT), 'the first turn was lost — the child did not keep its history')
-
-			const result = second.toolRowResult
-			assert.equal(result?.status, 'done', `the outcome status was ${result?.status}`)
-			assert.ok(result.summary.includes(SECOND_REPORT), 'the parent did not receive the second reply')
+			const childThread = await s.page.evaluate((id) => {
+				const t = globalThis.__voidChatThreadService.state.allThreads[id]
+				return {
+					roles: t.messages.map(m => m.role),
+					text: t.messages.map(m => m.displayContent ?? m.content ?? '').join('\n'),
+				}
+			}, child.id)
+			assert.deepEqual(childThread.roles, ['user', 'assistant', 'user', 'assistant'], `unexpected child transcript shape: ${childThread.roles.join(',')}`)
+			assert.ok(childThread.text.includes(SECOND_REPORT), 'the second reply is not in the child thread')
+			assert.ok(childThread.text.includes(CHILD_REPORT), 'the first turn was lost — the child did not keep its history')
 
 			// Rolled up once per turn: twice the per-turn cost. Rolling up the child's
 			// lifetime total each time instead would report three turns' worth here.
-			assert.equal(second.delegatingTotalTokens, STUB_USAGE.totalTokens * 2, 'the child\'s spend was rolled up more or less than once per turn')
+			const rolledUp = await s.page.evaluate((pid) => globalThis.__voidChatThreadService.cumulativeUsageThisThreadOfThreadId[pid]?.totalTokens ?? 0, parent.id)
+			assert.equal(rolledUp, STUB_USAGE.totalTokens * 2, 'the continued turn was rolled up more or less than once')
 
-			// The continuation row renders, and its body renders: the second reply is the
-			// text only the collapsible report puts in the DOM.
-			assert.ok(await domHas(s.page, 'Replied to subagent'), 'the send_message row did not render')
-			assert.ok(await domHas(s.page, SECOND_REPORT), 'the send_message row rendered without its report')
+			// The report comes through the same join as a spawned child's.
+			const collected = await s.page.evaluate(async ({ threadId, id, collectId }) => {
+				const svc = globalThis.__voidChatThreadService
+				await svc._runToolCall(threadId, 'collect_subagent', collectId, undefined, {
+					preapproved: false,
+					unvalidatedToolParams: { children: [id], timeout_seconds: 30 },
+				})
+				const row = svc.state.allThreads[threadId].messages.find(m => m.role === 'tool' && m.id === collectId)
+				return row?.result?.results?.[0] ?? null
+			}, { threadId: parent.id, id: child.id, collectId: 'call-continue-2-collect' })
+			t.diagnostic(`collected after continue: ${JSON.stringify(collected)}`)
+			assert.equal(collected?.status, 'done', `the continuation report was not collectable: ${JSON.stringify(collected)}`)
+			assert.ok(collected.summary.includes(SECOND_REPORT), 'the parent did not receive the second reply')
+
+			assert.ok(await domHas(s.page, 'Continued subagent'), 'the send_message row did not render')
+			assert.ok(await domHas(s.page, 'Collected subagents'), 'the continuation report row did not render')
 		})
 	})
 
@@ -1059,11 +1104,11 @@ describe('subagent delegation', () => {
 			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-BETA')), 'beta was never held, so the scenario proves nothing')
 
 			// This scenario drives tools by hand, so the parent's stream state is left at 'tool'
-			// by the last direct call — no loop is running to clear it. A wake would be queued
-			// behind a run that does not exist, so settle it to idle first: that is the state a
-			// real thread is in while it waits for its children.
+			// by the last direct call — no loop is running to clear it. A wake would wait behind
+			// a run that does not exist, so clear the running flag first: that is the state a
+			// real thread has while it waits for its children.
 			await s.page.evaluate((threadId) => {
-				globalThis.__voidChatThreadService._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' })
+				globalThis.__voidChatThreadService._setStreamState(threadId, undefined)
 			}, parent.id)
 
 			const wakeTurn = await waitFor(async () => {
@@ -1181,6 +1226,132 @@ describe('subagent delegation', () => {
 			assert.equal(joined?.length, 2, `one collect did not join both children: ${JSON.stringify(joined)}`)
 			assert.deepEqual(joined.map(r => r.status), ['done', 'done'], `a joined child did not report done: ${JSON.stringify(joined)}`)
 			assert.ok(joined.every(r => r.summary.includes('CHILD-REPORT')), `a report did not cross back: ${JSON.stringify(joined)}`)
+		})
+	})
+
+	test('a batch that collects one child and starts another runs both tools at once', async (t) => {
+		await h.withScenario('subagent/batch-concurrency', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			// One child is already running. Its request is held open, so a collect on it
+			// genuinely waits; the batch below puts that collect beside a fresh spawn.
+			const existing = await s.page.evaluate((parentId) => {
+				const svc = globalThis.__voidChatThreadService
+				return svc.startSubagent({
+					parentThreadId: parentId,
+					toolCallId: 'call-batch-existing',
+					alias: 'existing',
+					task: 'TASK-EXISTING',
+				}).childThreadId
+			}, parent.id)
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', existing)), 'the existing child never reached its held request')
+
+			const out = await s.page.evaluate(async ({ parentId, existingId }) => {
+				const svc = globalThis.__voidChatThreadService
+				svc._setStreamState(parentId, { isRunning: 'idle', interrupt: 'not_needed' })
+				const add = (name, id, rawParams) => svc._addMessageToThread(parentId, {
+					role: 'tool', type: 'tool_request', content: '(Pending...)', result: null,
+					name, params: rawParams, rawParamsStr: JSON.stringify(rawParams), id, rawParams,
+				})
+				add('collect_subagent', 'call-batch-collect', { children: [existingId], timeout_seconds: 60 })
+				add('run_subagent', 'call-batch-spawn', { alias: 'newbie', task: 'TASK-NEW' })
+				// The real loop awaits this. On unpatched code it blocks on the collect,
+				// so the spawn behind it is never reached.
+				void svc._tryDrainPendingBatch(parentId)
+				await new Promise(r => setTimeout(r, 150))
+				const rows = svc.state.allThreads[parentId].messages
+					.filter(m => m.role === 'tool' && m.id.startsWith('call-batch-'))
+					.map(m => ({ id: m.id, type: m.type }))
+				return {
+					rows,
+					existingRunning: svc.streamState[existingId]?.isRunning !== undefined,
+				}
+			}, { parentId: parent.id, existingId: existing })
+			t.diagnostic(`batch dispatch: ${JSON.stringify(out)}`)
+			assert.equal(out.existingRunning, true, 'control: the existing child is still running, so the collect has something to wait for')
+			assert.equal(
+				out.rows.find(r => r.id === 'call-batch-collect')?.type,
+				'running_now',
+				`the collect never started: ${JSON.stringify(out.rows)}`,
+			)
+
+			const spawned = await waitFor(() => s.page.evaluate((parentId) => {
+				const svc = globalThis.__voidChatThreadService
+				const child = Object.values(svc.state.allThreads)
+					.find(t => t.parentThreadId === parentId && t.alias === 'newbie')
+				return child ? child.id : null
+			}, parent.id), { tries: 60, ms: 100 })
+			assert.ok(spawned, 'the spawn never started while the collect was waiting on the existing child')
+			assert.equal(
+				await s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning !== undefined, spawned),
+				true,
+				'the spawned child did not start a run',
+			)
+		})
+	})
+
+	test('stopping a batch with two waiting collects ends both waits, not the child', async (t) => {
+		await h.withScenario('subagent/batch-stop', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const existing = await s.page.evaluate((parentId) => {
+				const svc = globalThis.__voidChatThreadService
+				return svc.startSubagent({
+					parentThreadId: parentId,
+					toolCallId: 'call-batch-stop-existing',
+					alias: 'existing',
+					task: 'TASK-STOP-BATCH',
+				}).childThreadId
+			}, parent.id)
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', existing)), 'the existing child never reached its held request')
+
+			await s.page.evaluate(async ({ parentId, existingId }) => {
+				const svc = globalThis.__voidChatThreadService
+				svc._setStreamState(parentId, { isRunning: 'idle', interrupt: 'not_needed' })
+				const add = (id) => {
+					const rawParams = { children: [existingId], timeout_seconds: 60 }
+					svc._addMessageToThread(parentId, {
+						role: 'tool', type: 'tool_request', content: '(Pending...)', result: null,
+						name: 'collect_subagent', params: { children: [existingId], timeoutSeconds: 60 },
+						rawParams, rawParamsStr: JSON.stringify(rawParams), id,
+					})
+				}
+				add('call-batch-stop-1')
+				add('call-batch-stop-2')
+				void svc._tryDrainPendingBatch(parentId)
+			}, { parentId: parent.id, existingId: existing })
+
+			const bothWaiting = await waitFor(() => s.page.evaluate((parentId) => {
+				const svc = globalThis.__voidChatThreadService
+				const rows = svc.state.allThreads[parentId].messages
+					.filter(m => m.role === 'tool' && m.id.startsWith('call-batch-stop-'))
+				return rows.length === 2 && rows.every(m => m.type === 'running_now') ? rows.map(m => m.type) : null
+			}, parent.id), { tries: 60, ms: 100 })
+			assert.ok(bothWaiting, 'fixture: both collects did not reach their wait')
+
+			const after = await s.page.evaluate(async ({ parentId, childId }) => {
+				const svc = globalThis.__voidChatThreadService
+				await svc.abortRunning(parentId)
+				let rows = []
+				for (let i = 0; i < 80; i++) {
+					rows = svc.state.allThreads[parentId].messages
+						.filter(m => m.role === 'tool' && m.id.startsWith('call-batch-stop-'))
+						.map(m => m.type)
+					if (rows.length === 2 && rows.every(t => t === 'rejected' || t === 'tool_error')) break
+					await new Promise(r => setTimeout(r, 50))
+				}
+				return {
+					rows,
+					childRunning: svc.streamState[childId]?.isRunning !== undefined,
+					stream: svc.streamState[parentId]?.isRunning ?? null,
+				}
+			}, { parentId: parent.id, childId: existing })
+			t.diagnostic(`batch stop: ${JSON.stringify(after)}`)
+			assert.deepEqual(after.rows, ['rejected', 'rejected'], 'stopping the batch did not end both collect waits')
+			assert.equal(after.childRunning, true, 'stopping the waits also stopped the child')
+			assert.equal(after.stream, null, 'the stopped thread did not clear its stream state')
 		})
 	})
 
@@ -1331,60 +1502,47 @@ describe('subagent delegation', () => {
 		})
 	})
 
-	test('stopping a send_message wait leaves the child running', async (t) => {
-		await h.withScenario('subagent/send-stop', async (s) => {
+	test('a continued child reports back through the automatic wake', async (t) => {
+		await h.withScenario('subagent/continue-wake', async (s) => {
 			const parent = await scenario(s.page)
-			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+			const first = await delegateFrom(s.page, { threadId: parent.id, alias: ALIAS, task: CHILD_MARKER, toolId: 'call-continue-wake-1' })
+			assert.equal(first.children.length, 1, 'the fixture did not create a child')
+			const childId = first.children[0].id
 
-			// A child that has finished its first run: `send_message` needs an idle child.
-			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: ALIAS, task: CHILD_MARKER, toolId: 'call-sendstop-spawn' })
-			const childId = spawned.handle?.childThreadId
-			assert.ok(childId, `the spawn returned no handle: ${JSON.stringify(spawned)}`)
-			assert.ok(await waitFor(() => answerRequestFor(s.page, CHILD_MARKER)), 'the first run was never held')
-			assert.ok(await waitFor(async () => (await childrenState(s.page, parent.id))[0]?.resultStatus === 'done'), 'the child never settled')
-
-			const out = await s.page.evaluate(async ({ threadId, id, message }) => {
+			await h.stubLLM(s.page, SECOND_REPORT, { usage: STUB_USAGE, hang: true })
+			const sent = await s.page.evaluate(async ({ threadId, id, message }) => {
 				const svc = globalThis.__voidChatThreadService
-				// Not awaited: this call is what the stop interrupts.
-				const send = svc._runToolCall(threadId, 'send_message', 'call-sendstop', undefined, {
+				svc._setStreamState(threadId, undefined)
+				void svc._runToolCall(threadId, 'send_message', 'call-continue-wake-send', undefined, {
 					preapproved: false,
 					unvalidatedToolParams: { child_thread_id: id, message },
 				})
-				let parked = false
-				for (let i = 0; i < 200; i++) {
-					if (svc.streamState[threadId]?.isRunning === 'tool') { parked = true; break }
-					await new Promise(r => setTimeout(r, 20))
+				let row
+				for (let i = 0; i < 60; i++) {
+					await new Promise(r => setTimeout(r, 50))
+					row = svc.state.allThreads[threadId].messages.find(m => m.role === 'tool' && m.id === 'call-continue-wake-send')
+					if (row?.type !== 'tool_request' && row?.type !== 'running_now') break
 				}
-				await svc.abortRunning(threadId)
-				// The interrupt must not have cascaded into the child. Its run may not have reached
-				// its first request when the parent was stopped, so wait for it rather than reading
-				// the state in the same tick as the abort.
-				let childRunning = false
-				for (let i = 0; i < 200; i++) {
-					if (svc.streamState[id]?.isRunning !== undefined) { childRunning = true; break }
-					await new Promise(r => setTimeout(r, 20))
-				}
-				void send
-				return { parked, childRunning }
-			}, { threadId: parent.id, id: childId, message: 'FOLLOW-UP: keep going' })
+				svc._setStreamState(threadId, undefined)
+				return { type: row?.type ?? null, result: row?.result ?? null }
+			}, { threadId: parent.id, id: childId, message: SECOND_TASK })
+			assert.equal(sent.type, 'success', `send_message did not return a handle: ${JSON.stringify(sent)}`)
+			assert.equal(sent.result?.status, 'running', 'the continuation did not start a run')
 
-			t.diagnostic(`stop during send_message: ${JSON.stringify(out)}`)
-			assert.ok(out.parked, 'the send_message never parked in the tool, so stopping it would prove nothing')
-			assert.equal(out.childRunning, true, 'stopping the wait also stopped the child')
+			assert.ok(await waitFor(() => answerRequestFor(s.page, SECOND_TASK)), 'the continued child never reached its held request')
+			assert.ok(await waitFor(async () => (await childrenState(s.page, parent.id))[0]?.resultStatus === 'done'), 'the continued child did not settle')
 
-			// The work continued, so its report is still collectable.
-			assert.ok(await waitFor(() => answerRequestFor(s.page, 'FOLLOW-UP')), 'the follow-up request was never held')
-			assert.ok(await waitFor(async () => (await childrenState(s.page, parent.id))[0]?.resultStatus === 'done'), 'the child did not settle after the wait ended')
-			const later = await s.page.evaluate(async ({ threadId, id }) => {
-				const svc = globalThis.__voidChatThreadService
-				await svc._runToolCall(threadId, 'collect_subagent', 'call-sendstop-collect', undefined, {
-					preapproved: false,
-					unvalidatedToolParams: { children: [id], timeout_seconds: 30 },
-				})
-				const row = svc.state.allThreads[threadId].messages.find(m => m.role === 'tool' && m.id === 'call-sendstop-collect')
-				return row?.result?.results?.[0] ?? null
-			}, { threadId: parent.id, id: childId })
-			assert.equal(later?.status, 'done', `the report was lost with the wait: ${JSON.stringify(later)}`)
+			const wakeTurn = await waitFor(async () => {
+				const texts = await s.page.evaluate((threadId) => globalThis.__voidChatThreadService.state.allThreads[threadId].messages
+					.filter(m => m.role === 'user')
+					.map(m => m.displayContent ?? m.content ?? ''), parent.id)
+				return texts.find(text => text.includes('<wake')) ?? null
+			}, { tries: 200, ms: 100 })
+			t.diagnostic(`continue wake: ${JSON.stringify(wakeTurn)}`)
+			assert.ok(wakeTurn, 'the continued child settled without reporting back')
+			assert.match(wakeTurn, /rule="auto"/)
+			assert.ok(wakeTurn.includes(`${ALIAS}: done`), 'the automatic wake does not name the continued child')
+			assert.ok(wakeTurn.includes(SECOND_REPORT), 'the automatic wake did not carry the second report')
 		})
 	})
 
@@ -1433,6 +1591,60 @@ describe('subagent delegation', () => {
 			await second.close()
 		}
 		assert.equal(JSON.parse(second.readThread(childId)).resultStatus, undefined, 'reading the status persisted it')
+	})
+
+	test('a lost child from a previous window does not ride a later auto wake', async (t) => {
+		const dirs = h.createProfile('subagent/lost-wake')
+		const first = await h.launchVoid(dirs)
+		let parentId, lostId
+		try {
+			const parent = await scenario(first.page)
+			parentId = parent.id
+			await h.stubLLM(first.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+			const lost = await spawnChild(first.page, { threadId: parent.id, alias: 'lost', task: 'TASK-LOST', toolId: 'call-lost-spawn' })
+			lostId = lost.handle?.childThreadId
+			assert.ok(lostId, 'the fixture did not create the child that will be lost')
+			assert.ok(await waitFor(() => first.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning !== undefined, lostId)), 'the lost child never started')
+			await first.page.evaluate(() => globalThis.__voidChatThreadService._flushPendingThreadWrites())
+			await sleep(300)
+		} finally {
+			await first.close()
+		}
+		assert.equal(JSON.parse(first.readThread(lostId)).resultStatus, undefined, 'the lost child recorded an outcome instead of being lost')
+
+		const second = await h.launchVoid(dirs)
+		try {
+			await second.page.evaluate((pid) => globalThis.__voidChatThreadService.switchToThread(pid), parentId)
+			assert.ok(await h.ensureModelSelection(second.page), 'fixture: no Chat model selected after the relaunch')
+			await h.stubLLM(second.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+			const freshId = await second.page.evaluate((pid) => {
+				const svc = globalThis.__voidChatThreadService
+				return svc.startSubagent({
+					parentThreadId: pid,
+					toolCallId: 'call-fresh-spawn',
+					alias: 'fresh',
+					task: 'TASK-FRESH',
+				}).childThreadId
+			}, parentId)
+			assert.ok(freshId, 'the fixture did not create the fresh child')
+			assert.ok(await waitFor(() => second.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', freshId)), 'the fresh child never reached its held request')
+			await second.page.evaluate((pid) => globalThis.__voidChatThreadService._setStreamState(pid, undefined), parentId)
+			assert.ok(await waitFor(() => answerRequestFor(second.page, 'TASK-FRESH')), 'the fresh child was never held')
+			assert.ok(await waitFor(() => second.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'done', freshId)), 'the fresh child did not settle')
+
+			const wakeTurn = await waitFor(async () => {
+				const texts = await second.page.evaluate((pid) => globalThis.__voidChatThreadService.state.allThreads[pid].messages
+					.filter(m => m.role === 'user')
+					.map(m => m.displayContent ?? m.content ?? ''), parentId)
+				return texts.find(text => text.includes('<wake')) ?? null
+			}, { tries: 200, ms: 100 })
+			t.diagnostic(`lost-child wake: ${JSON.stringify(wakeTurn)}`)
+			assert.ok(wakeTurn, 'the fresh child did not trigger the automatic wake')
+			assert.ok(wakeTurn.includes('fresh: done'), 'the automatic wake did not carry the fresh child')
+			assert.ok(!wakeTurn.includes('lost:'), 'a lost child from a previous window rode the later automatic wake')
+		} finally {
+			await second.close()
+		}
 	})
 
 	test('a child thread and its linkage survive a restart', async (t) => {
@@ -1522,8 +1734,19 @@ describe('subagent delegation', () => {
 			const rowRunning = await waitFor(async () => s.page.evaluate(() => !!document.querySelector('[data-void-subagent-status="running"]')), { tries: 100, ms: 100 })
 			assert.ok(rowRunning, 'the subagent row must say the child is running')
 
+			// Clicking the composer's running chip views the running child, like the row's View.
+			const childId = spawned.handle?.childThreadId
+			assert.ok(childId, 'the spawn returned no child handle')
+			await s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-running-subagents]')
+				if (el instanceof HTMLElement) el.click()
+			})
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.currentThreadId === id, childId)), 'clicking the running chip did not open the running child')
+			await s.page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), parent.id)
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.currentThreadId === id, parent.id)), 'could not return to the parent chat')
+
 			await s.page.evaluate((threadId) => {
-				globalThis.__voidChatThreadService._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' })
+				globalThis.__voidChatThreadService._setStreamState(threadId, undefined)
 			}, parent.id)
 			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-SOLO')), 'the child was never held')
 
@@ -1544,31 +1767,182 @@ describe('subagent delegation', () => {
 		})
 	})
 
-	test('a report joins the first queued message instead of queueing behind it', async (t) => {
-		await h.withScenario('subagent/queue-merge', async (s) => {
+	test('a wake waits separately while its thread runs, then starts a turn directly', async (t) => {
+		await h.withScenario('subagent/wake-pending', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: 'solo', task: 'TASK-PENDING', toolId: 'call-pending-spawn' })
+			assert.equal(spawned.rowType, 'success', `spawn failed: ${JSON.stringify(spawned)}`)
+			const childId = spawned.handle?.childThreadId
+			assert.ok(childId, 'the spawn returned no child handle')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', childId)), 'the child never reached its held request')
+
+			await s.page.evaluate((parentId) => globalThis.__voidChatThreadService._setStreamState(parentId, undefined), parent.id)
+			await s.page.evaluate(async ({ parentId }) => {
+				await globalThis.__voidChatThreadService.addUserMessageAndStreamResponse({ userMessage: 'PARENT-RUN-PENDING', threadId: parentId })
+			}, { parentId: parent.id })
+			assert.ok(await waitFor(() => s.page.evaluate(() => (globalThis.__voidPendingLLMRequests ?? [])
+				.some(opts => JSON.stringify(opts ?? {}).includes('PARENT-RUN-PENDING')))), 'the parent turn never reached its held request')
+
+			// Release the child and let its auto-report wake pass the batch window while the
+			// parent is still mid-turn.
+			assert.ok(await answerRequestFor(s.page, 'TASK-PENDING'), 'the child request was not held')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'done', childId)), 'the child did not settle')
+			assert.ok(await wakeIsWaiting(s.page, parent.id), 'the settled child never produced a pending wake')
+
+			const whileRunning = await s.page.evaluate((parentId) => {
+				const svc = globalThis.__voidChatThreadService
+				const thread = svc.state.allThreads[parentId]
+				return {
+					running: svc.streamState[parentId]?.isRunning ?? null,
+					queued: svc.getQueuedMessages(parentId).map(m => m.userMessage),
+					wakeTurns: thread.messages.filter(m => m.role === 'user' && (m.displayContent ?? m.content ?? '').includes('<wake')).length,
+				}
+			}, parent.id)
+			t.diagnostic(`while parent runs: ${JSON.stringify(whileRunning)}`)
+			assert.equal(whileRunning.running, 'LLM', 'control: the parent is still mid-turn while the wake waits')
+			assert.deepEqual(whileRunning.queued, [], 'the wake was put in the user queue while the thread was running')
+			assert.equal(whileRunning.wakeTurns, 0, 'the wake turn started while the parent turn was still running')
+
+			// Finish the parent turn: with no user message queued, the wake starts directly.
+			assert.ok(await answerRequestFor(s.page, 'PARENT-RUN-PENDING'), 'the parent request was not held')
+			const wakeRequest = await waitFor(() => s.page.evaluate(() => {
+				const hit = (globalThis.__voidPendingLLMRequests ?? [])
+					.find(opts => JSON.stringify(opts ?? {}).includes('<wake'))
+				return hit ? JSON.stringify(hit).replace(/\\"/g, '"') : null
+			}), { tries: 100, ms: 100 })
+			assert.ok(wakeRequest, 'the pending wake did not start a turn after the parent run ended')
+			assert.ok(wakeRequest.includes('rule="auto"'), 'the wake turn did not name the automatic rule')
+			assert.match(wakeRequest, /solo: done/, 'the wake turn did not carry the settled child')
+
+			const wakeTurns = await s.page.evaluate((parentId) => globalThis.__voidChatThreadService.state.allThreads[parentId].messages
+				.filter(m => m.role === 'user' && (m.displayContent ?? m.content ?? '').includes('<wake')).length, parent.id)
+			assert.equal(wakeTurns, 1, 'the wake did not become exactly one user-role turn')
+		})
+	})
+
+	test('a wake pending before a user message is sent together with it, user text first', async (t) => {
+		await h.withScenario('subagent/wake-merge', async (s) => {
 			const parent = await scenario(s.page)
 			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
 
 			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: 'solo', task: 'TASK-QUEUE', toolId: 'call-queue-spawn' })
 			assert.equal(spawned.rowType, 'success', `spawn failed: ${JSON.stringify(spawned)}`)
+			const childId = spawned.handle?.childThreadId
+			assert.ok(childId, 'the spawn returned no child handle')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', childId)), 'the child never reached its held request')
 
-			await s.page.evaluate((threadId) => {
+			await s.page.evaluate((parentId) => globalThis.__voidChatThreadService._setStreamState(parentId, undefined), parent.id)
+			await s.page.evaluate(async ({ parentId }) => {
+				await globalThis.__voidChatThreadService.addUserMessageAndStreamResponse({ userMessage: 'PARENT-RUN-QUEUE', threadId: parentId })
+			}, { parentId: parent.id })
+			assert.ok(await waitFor(() => s.page.evaluate(() => (globalThis.__voidPendingLLMRequests ?? [])
+				.some(opts => JSON.stringify(opts ?? {}).includes('PARENT-RUN-QUEUE')))), 'the parent turn never reached its held request')
+
+			assert.ok(await answerRequestFor(s.page, 'TASK-QUEUE'), 'the child request was not held')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'done', childId)), 'the child did not settle')
+			assert.ok(await wakeIsWaiting(s.page, parent.id), 'the settled child never produced a pending wake')
+
+			// The user queues AFTER the wake fired. It must still be one turn, user text first.
+			await s.page.evaluate((parentId) => {
+				globalThis.__voidChatThreadService.queueUserMessage(parentId, {
+					userMessage: 'USER-FOLLOWUP', chatSelections: [], pendingImageBytes: new Map(),
+				})
+			}, parent.id)
+			assert.ok(await answerRequestFor(s.page, 'PARENT-RUN-QUEUE'), 'the parent request was not held')
+
+			const nextTurn = await waitFor(() => s.page.evaluate(() => {
+				const hit = (globalThis.__voidPendingLLMRequests ?? [])
+					.find(opts => JSON.stringify(opts ?? {}).includes('<wake'))
+				return hit ? JSON.stringify(hit) : null
+			}), { tries: 100, ms: 100 })
+			assert.ok(nextTurn, 'the wake did not start a turn after the parent run ended')
+			assert.ok(nextTurn.includes('USER-FOLLOWUP'), 'the wake was sent as its own turn and left the queued user message behind')
+			assert.ok(nextTurn.indexOf('USER-FOLLOWUP') < nextTurn.indexOf('<wake'), 'the user text must come before the wake block')
+			assert.equal((nextTurn.match(/<wake/g) ?? []).length, 1, 'the merged turn must carry exactly one wake block')
+			const queue = await s.page.evaluate((parentId) => globalThis.__voidChatThreadService.getQueuedMessages(parentId).length, parent.id)
+			assert.equal(queue, 0, 'the queued user message was not consumed with the wake')
+		})
+	})
+
+	test('wake batches that fire while a turn runs are collected into one next turn', async (t) => {
+		await h.withScenario('subagent/wake-collect', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const alpha = await spawnChild(s.page, { threadId: parent.id, alias: 'alpha', task: 'TASK-WAKE-ALPHA', toolId: 'call-wake-alpha' })
+			const beta = await spawnChild(s.page, { threadId: parent.id, alias: 'beta', task: 'TASK-WAKE-BETA', toolId: 'call-wake-beta' })
+			assert.equal(alpha.rowType, 'success', `alpha spawn failed: ${JSON.stringify(alpha)}`)
+			assert.equal(beta.rowType, 'success', `beta spawn failed: ${JSON.stringify(beta)}`)
+			const alphaId = alpha.handle?.childThreadId
+			const betaId = beta.handle?.childThreadId
+			assert.ok(alphaId && betaId, 'a spawn returned no child handle')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', alphaId)), 'alpha never reached its held request')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', betaId)), 'beta never reached its held request')
+
+			await s.page.evaluate((parentId) => globalThis.__voidChatThreadService._setStreamState(parentId, undefined), parent.id)
+			const armed = await s.page.evaluate((parentId) => {
 				const svc = globalThis.__voidChatThreadService
-				svc.queueUserMessage(threadId, { userMessage: 'QUEUED-ASK', chatSelections: [], pendingImageBytes: new Map() })
-				svc._setStreamState(threadId, { isRunning: 'LLM', interrupt: 'not_needed' })
+				return [
+					svc.addWakeRule({ parentThreadId: parentId, watching: ['alpha'], mode: 'any', attach: 'reports', wakeId: 'w1', bySeconds: null }).wakeId,
+					svc.addWakeRule({ parentThreadId: parentId, watching: ['beta'], mode: 'any', attach: 'reports', wakeId: 'w2', bySeconds: null }).wakeId,
+				]
+			}, parent.id)
+			assert.deepEqual(armed, ['w1', 'w2'], 'fixture: both wake rules must be armed')
+
+			await s.page.evaluate(async ({ parentId }) => {
+				await globalThis.__voidChatThreadService.addUserMessageAndStreamResponse({ userMessage: 'PARENT-RUN-COLLECT', threadId: parentId })
+			}, { parentId: parent.id })
+			assert.ok(await waitFor(() => s.page.evaluate(() => (globalThis.__voidPendingLLMRequests ?? [])
+				.some(opts => JSON.stringify(opts ?? {}).includes('PARENT-RUN-COLLECT')))), 'the parent turn never reached its held request')
+
+			// First wake batch: alpha settles alone.
+			assert.ok(await answerRequestFor(s.page, 'TASK-WAKE-ALPHA'), 'alpha request was not held')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'done', alphaId)), 'alpha did not settle')
+			assert.ok(await wakeIsWaiting(s.page, parent.id), 'alpha did not produce a pending wake')
+			const beforeSecond = await s.page.evaluate((parentId) => {
+				const svc = globalThis.__voidChatThreadService
+				return {
+					pending: svc._pendingWakesOfThreadId?.get(parentId)?.length ?? 0,
+					queuedChars: (svc.getQueuedMessages(parentId)[0]?.userMessage ?? '').length,
+				}
 			}, parent.id)
 
-			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-QUEUE')), 'the child was never held')
-			const head = await waitFor(async () => {
-				const queued = await s.page.evaluate((id) => globalThis.__voidChatThreadService.getQueuedMessages(id).map(m => m.userMessage), parent.id)
-				const first = queued[0] ?? ''
-				return first.includes('<wake') ? { count: queued.length, first } : null
-			}, { tries: 200, ms: 100 })
-			t.diagnostic(`queued after settle: ${JSON.stringify(head)}`)
-			assert.ok(head, 'the report was not merged into the queued message')
-			assert.equal(head.count, 1, 'the report must not add a second queued message')
-			assert.ok(head.first.indexOf('QUEUED-ASK') < head.first.indexOf('<wake'), 'the report must follow the user text')
-			assert.equal((head.first.match(/<wake/g) ?? []).length, 1, 'exactly one report block')
+			// Second wake batch: beta settles later, and its wake must join the first list.
+			assert.ok(await answerRequestFor(s.page, 'TASK-WAKE-BETA'), 'beta request was not held')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'done', betaId)), 'beta did not settle')
+			assert.ok(await waitFor(() => s.page.evaluate(({ parentId, before }) => {
+				const svc = globalThis.__voidChatThreadService
+				const pending = svc._pendingWakesOfThreadId?.get(parentId)?.length ?? 0
+				const queuedChars = (svc.getQueuedMessages(parentId)[0]?.userMessage ?? '').length
+				return pending > before.pending || queuedChars > before.queuedChars
+			}, { parentId: parent.id, before: beforeSecond }), { tries: 100, ms: 100 }), 'the second wake batch never arrived')
+
+			const whileRunning = await s.page.evaluate((parentId) => {
+				const svc = globalThis.__voidChatThreadService
+				const thread = svc.state.allThreads[parentId]
+				return {
+					running: svc.streamState[parentId]?.isRunning ?? null,
+					wakeTurns: thread.messages.filter(m => m.role === 'user' && (m.displayContent ?? m.content ?? '').includes('<wake')).length,
+				}
+			}, parent.id)
+			assert.equal(whileRunning.running, 'LLM', 'control: the parent is still mid-turn while both wakes wait')
+			assert.equal(whileRunning.wakeTurns, 0, 'a wake turn started while the parent turn was still running')
+
+			assert.ok(await answerRequestFor(s.page, 'PARENT-RUN-COLLECT'), 'the parent request was not held')
+			const nextTurn = await waitFor(() => s.page.evaluate(() => {
+				const hit = (globalThis.__voidPendingLLMRequests ?? [])
+					.find(opts => JSON.stringify(opts ?? {}).includes('<wake'))
+				return hit ? JSON.stringify(hit).replace(/\\"/g, '"') : null
+			}), { tries: 100, ms: 100 })
+			assert.ok(nextTurn, 'the collected wakes did not start a turn after the parent run ended')
+			assert.ok(nextTurn.includes('rule="w1"'), 'the first wake batch was lost')
+			assert.ok(nextTurn.includes('rule="w2"'), 'the second wake batch was not collected with its rule header')
+			assert.ok((nextTurn.match(/<wake/g) ?? []).length >= 2, 'the collected wakes were not sent in one turn')
+			const wakeTurns = await s.page.evaluate((parentId) => globalThis.__voidChatThreadService.state.allThreads[parentId].messages
+				.filter(m => m.role === 'user' && (m.displayContent ?? m.content ?? '').includes('<wake')).length, parent.id)
+			assert.equal(wakeTurns, 1, 'the collected wakes were split into more than one user-role turn')
 		})
 	})
 

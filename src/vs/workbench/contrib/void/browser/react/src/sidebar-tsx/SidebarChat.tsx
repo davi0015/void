@@ -341,17 +341,19 @@ const RunningSubagentsChip = () => {
 		})
 		.join('\n')
 
-	return <div
+	return <button
+		type='button'
 		data-void-running-subagents={running.length}
-		className='flex items-center gap-1 shrink-0 text-xs text-void-fg-3 select-none'
+		className='flex items-center gap-1 shrink-0 text-xs text-void-fg-3 select-none cursor-pointer bg-transparent border-0 p-0 hover:text-void-fg-1 transition-colors'
 		title={detail}
 		data-tooltip-id='void-tooltip'
 		data-tooltip-content={detail}
 		data-tooltip-place='top'
+		onClick={() => chatThreadsService.switchToThread(running[0].childThreadId)}
 	>
 		<span className='size-1.5 rounded-full bg-blue-500 animate-pulse' />
 		<span className='whitespace-nowrap'>{running.length} running</span>
-	</div>
+	</button>
 }
 
 const ChatRoleDropdown = ({ className }: { className: string }) => {

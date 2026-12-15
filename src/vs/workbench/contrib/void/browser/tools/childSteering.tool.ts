@@ -34,13 +34,15 @@ const delegationServiceOf = (ctx: ToolCtx) =>
 
 export const sendMessageToolCore: ToolDefinitionCore<'send_message'> = {
 	name: 'send_message',
-	description: `Continue a subagent you started with \`run_subagent\`, and wait for its reply.
+	description: `Continue a subagent you started with \`run_subagent\` and keep working. Like \`run_subagent\`, this returns immediately with a handle; the report comes back when you ask for it with \`collect_subagent\`, or by itself when the child settles.
 
 This is the same child, not a new one: it still has its own history, its own report, and everything it did and learned on earlier turns. Use it to follow up — ask for a fix after it reported test failures, ask a question about what it found, or give it the next step of a task you split up. Starting a fresh \`run_subagent\` instead throws that away and pays to re-explore.
 
 Address the child by \`alias\` (the name you gave it) or by \`child_thread_id\` (what \`list_children\` returns). If you have forgotten which children exist — a long conversation may have been summarised since you spawned them — call \`list_children\` first rather than guessing.
 
-The message is the child's next instruction, and its whole input for this turn: it does not see this conversation, so refer to files by path rather than to "the change we discussed". The reply is bounded the way a collected report is: a status, a summary and the files the child changed, never its transcript.`,
+The message is the child's next instruction, and its whole input for this turn: it does not see this conversation, so refer to files by path rather than to "the change we discussed". The reply is bounded the way a collected report is: a status, a summary and the files the child changed, never its transcript.
+
+Returns \`{ childThreadId, alias, status: "running" }\`. Collect its report with \`collect_subagent\` when you need it, read its status with \`list_children\`, and stop it with \`cancel_subagent\` if the work is no longer needed.`,
 	params: {
 		alias: { description: 'The name you gave the child when you spawned it, e.g. "tester". Use this or child_thread_id, not both.' },
 		child_thread_id: { description: 'The child\'s thread id, from `list_children` or a previous result. Use this when the alias is unknown or the conversation has been summarised.' },
@@ -65,41 +67,30 @@ The message is the child's next instruction, and its whole input for this turn: 
 
 	callTool: async ({ childThreadId, alias, message }, ctx, threadId) => {
 		const delegation = delegationServiceOf(ctx)
-		// Resolution and the run both happen inside `continueSubagent`; it throws when
-		// the child is not this thread's, which `_runToolCall` turns into a tool error.
-		const { result } = delegation.continueSubagent({
+		// Resolution and starting the run happen inside `continueSubagent`; it throws when
+		// the child is not this thread's or is still running, which `_runToolCall` turns
+		// into a tool error.
+		const started = delegation.continueSubagent({
 			parentThreadId: threadId,
 			childThreadId: childThreadId ?? undefined,
 			alias: alias ?? undefined,
 			message,
 		})
-		// Stopping the parent's turn stops the WAIT, never the child (§M3, §2). The child
-		// keeps running and records its own outcome on its thread, so a later
-		// `collect_subagent` returns the report; `cancel_subagent` is the deliberate act that
-		// stops work. Aborting the child here, as this used to, made a user interrupt during a
-		// follow-up kill a step of the plan it was interrupting.
-		return { result, interruptTool: () => { } }
+		// Deliberately not awaited, and no interruptTool: like `run_subagent`, the child
+		// runs beside the parent and its outcome is read by collect or the automatic wake.
+		// The catch is for a bug in the run path, not for a child outcome — outcomes are
+		// values and never reject.
+		started.result.catch(e => { console.error('[delegation] a continued child run threw instead of returning an outcome:', e) })
+
+		return { result: { childThreadId: started.childThreadId, alias: started.alias, status: 'running' as const } }
 	},
 
 	stringOfResult: ({ alias, childThreadId }, result) => {
-		const who = alias ?? `subagent ${childThreadId?.slice(0, 8)}`
-		const head = result.status === 'done'
-			? `"${who}" replied.`
-			: result.status === 'blocked'
-				? `"${who}" stopped before replying and needs permission to continue.`
-				: result.status === 'rejected'
-					? `"${who}" was stopped before it replied.`
-					: result.status === 'budget_exceeded'
-						? `"${who}" stopped at its budget.`
-						: `"${who}" failed.`
-		const filesLine = result.filesTouched.length > 0
-			? `\nFiles it changed: ${result.filesTouched.join(', ')}`
-			: ''
-		const errorLine = result.error ? `\nError: ${result.error}` : ''
-		return `${head}\n--- reply ---\n${result.summary.trim() || '(no reply)'}\n--- end of reply ---${filesLine}${errorLine}`
+		const who = result.alias || alias || `subagent ${(result.childThreadId || childThreadId || '').slice(0, 8)}`
+		return `Continued subagent "${who}" (id ${result.childThreadId}). It runs in its own thread with its history, beside this conversation.\nCall collect_subagent with "${result.childThreadId}" (or "${who}") only when you need its report sooner — when every subagent of a thread has settled, a turn starts by itself carrying their reports; list_children shows its status; cancel_subagent stops it if the work is no longer needed.`
 	},
 
-	title: { done: 'Replied to subagent', proposed: 'Message subagent', running: 'Waiting for subagent' },
+	title: { done: 'Continued subagent', proposed: 'Continue subagent', running: 'Continuing subagent' },
 }
 
 export const listChildrenToolCore: ToolDefinitionCore<'list_children'> = {

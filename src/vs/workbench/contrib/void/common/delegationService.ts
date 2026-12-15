@@ -92,8 +92,10 @@ export type CancelSubagentRequest = {
 export type StartedSubagent = {
 	/** The child thread's id, available before the run finishes. */
 	childThreadId: string
+	/** The name the parent coined for the child; a continued child keeps it. */
+	alias: string
 	/**
-	 * Resolves with the bounded outcome the parent's tool result carries. It does
+	 * Resolves with the bounded outcome the run records on the child thread. It does
 	 * not reject for a child that failed, needed approval or was interrupted —
 	 * those are outcomes, and a rejection would be a malformed tool result rather
 	 * than an answer.

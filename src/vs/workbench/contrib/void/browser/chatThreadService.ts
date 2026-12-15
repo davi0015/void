@@ -547,7 +547,8 @@ export type ThreadStreamState = {
 			// Ordered list of tool calls being streamed from the LLM. Most turns have
 			// length 0 (pure text) or 1 (single tool call). Providers that support
 			// parallel tool calling (OpenAI, Anthropic, Gemini) may emit multiple.
-			// Tools are executed serially by the agent loop in this order.
+			// Approval-free tools run concurrently when batched; approval-gated ones pause
+			// in order for the user, so the transcript rows stay in emission order.
 			toolCallsSoFar: RawToolCallObj[];
 		};
 		toolInfo?: undefined;
@@ -952,6 +953,15 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	// preserves the list for manual send-now. In-memory only, dropped with
 	// the thread.
 	private readonly _queuedMessagesOfThreadId = new Map<string, QueuedMessage[]>();
+	// Wakes collected while a run is active, in arrival order. Separate from the user queue:
+	// a wake is not something the user typed, so it must not appear as a removable queued
+	// message, and it must not be sent ahead of a message the user queues after it. At the
+	// next idle boundary the whole list rides the queued user message if there is one, or
+	// starts a wake turn directly if there is not.
+	private readonly _pendingWakesOfThreadId = new Map<string, WakeMessageEntry[]>();
+	// A next turn starts asynchronously (the send path loads messages and builds volatile
+	// context), so this marks the window in which another wake must wait behind that start.
+	private readonly _startingNextTurnOfThreadId = new Set<string>();
 
 	// When the current step of each running thread began, for the child peek. In memory
 	// because it is about a run: a reload has no runs to measure, and the first state a
@@ -1013,10 +1023,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	//    _tryDrainPendingBatch encounters that sibling.
 	private readonly _pendingMergeSiblingIds = new Map<string, string[]>()
 	private readonly _mergedEditToolOutcomes = new Map<string, 'success' | string>()
-	// Concurrent terminal tool execution: tracks how many terminal tools are
-	// currently running concurrently per thread, and their interruptor promises
-	// so abortRunning can interrupt all of them. Terminal tools are independent
-	// (each has its own terminalId) so they can safely run in parallel.
+	// Concurrent tool execution: approval-free builtin tools (read-only and delegation) and
+	// auto-approved terminals start without waiting for the batch's previous tool. The counter
+	// and interruptor list let abortRunning stop every tool still running.
 	private readonly _concurrentRunningCountOfThreadId = new Map<string, number>()
 	private readonly _concurrentInterruptorsOfThreadId = new Map<string, Promise<() => void>[]>()
 	// Prevents double-resume: when a concurrent tool finishes and triggers
@@ -3141,8 +3150,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * tool is always the FIRST of this list (the batch processor runs them in order, so
 	 * any tool before the paused one is already in a terminal state like `success`).
 	 *
-	 * Consecutive trailing is correct even with concurrent terminal execution: tools are
-	 * approved in order, so a `running_now` tool is always before the remaining
+	 * Consecutive trailing is correct even with concurrent tool execution: tools are
+	 * started/approved in order, so a `running_now` tool is always before the remaining
 	 * `tool_request` tools in the message list, never between them.
 	 */
 	private _getPendingBatchTools = (threadId: string): (ToolMessage<ToolName> & { type: 'tool_request' })[] => {
@@ -3156,16 +3165,6 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return pending
 	}
 
-	/**
-	 * Runs all currently-pending tool_requests at the tail of the thread, in order.
-	 * Each call to `_runToolCall` validates, checks approval, and either runs the tool
-	 * or pauses for user approval. Returns:
-	 *   - 'awaiting_user' if a tool paused for approval (remaining tools stay pending)
-	 *   - 'waiting_tools' if the batch is empty but background concurrent tools
-	 *     are still running (nothing actionable — caller must not resume yet)
-	 *   - 'interrupted' if a tool was interrupted (agent should terminate)
-	 *   - 'done' if all pending tools ran to a terminal state
-	 */
 	/** After a merged edit_file tool finishes, record outcomes for its siblings. */
 	private _recordMergedSiblingOutcomes(threadId: string, toolId: string) {
 		const siblingIds = this._pendingMergeSiblingIds.get(toolId)
@@ -3208,6 +3207,17 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return true
 	}
 
+	/**
+	 * Starts the currently-pending tool_requests at the tail of the thread, in order.
+	 * Approval-free builtin tools (when another tool follows) and auto-approved terminals
+	 * fire concurrently; a tool that can write or needs approval stays awaited/serial.
+	 * Each call validates, checks approval, and either starts the tool or pauses. Returns:
+	 *   - 'awaiting_user' if a tool paused for approval (remaining tools stay pending)
+	 *   - 'waiting_tools' if the batch is empty but background concurrent tools
+	 *     are still running (nothing actionable — caller must not resume yet)
+	 *   - 'interrupted' if a tool was interrupted (agent should terminate)
+	 *   - 'done' if all pending tools ran to a terminal state
+	 */
 	private _tryDrainPendingBatch = async (threadId: string): Promise<'done' | 'awaiting_user' | 'waiting_tools' | 'interrupted'> => {
 		while (true) {
 			// If the stream was cleared (e.g. by abortRunning) while a tool was
@@ -3274,13 +3284,19 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				}
 			}
 
-			// Auto-approved terminal tools fire concurrently instead of being
-			// awaited — the user shouldn't wait for one terminal to finish before
-			// seeing the next tool's approval button. Validation is done here so
-			// invalid params fall through to _runToolCall's error handling.
+			// Approval-free builtin tools (read-only and delegation) are independent by
+			// contract: the model batches them so they run together. When another tool
+			// follows, fire this one without awaiting so a blocking tool (collect_subagent)
+			// cannot hold a spawn or read behind it. A single-tool batch stays serial, which
+			// keeps the ordinary tool stream state (toolInfo) for the UI and child peek.
+			// Auto-approved terminal tools keep firing concurrently as before. Validation
+			// is done here so invalid params fall through to _runToolCall's error handling.
 			if (isABuiltinToolName(next.name)) {
 				const nextApprovalType = approvalTypeOfBuiltinToolName[next.name]
-				if (nextApprovalType === 'terminal') {
+				let canFireConcurrently = false
+				if (nextApprovalType === undefined) {
+					canFireConcurrently = pending.length > 1
+				} else if (nextApprovalType === 'terminal') {
 					// Effective mode = global config OR this thread's permission-mode
 					// grant, whichever allows more. Terminal tools are NOT workspace-
 					// scoped, so 'workspace' === 'all' here.
@@ -3293,14 +3309,15 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 							isAutoApproved = shouldAutoApprove(terminalParams.command, allowlist)
 						}
 					}
-					if (isAutoApproved) {
-						try {
-							const validated = this._toolsService.validateParams[next.name](next.rawParams)
-							this._fireConcurrentTerminal(threadId, { ...next, params: validated })
-							continue // immediately process next tool
-						} catch {
-							// Validation failed — fall through to serial _runToolCall
-						}
+					canFireConcurrently = isAutoApproved
+				}
+				if (canFireConcurrently) {
+					try {
+						const validated = this._toolsService.validateParams[next.name](next.rawParams)
+						this._fireConcurrentTool(threadId, { ...next, params: validated })
+						continue // immediately process next tool
+					} catch {
+						// Validation failed — fall through to serial _runToolCall
 					}
 				}
 			}
@@ -3505,7 +3522,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const tool = pending.find(t => t.id === toolId)
 		if (!tool) return
 
-		this._fireConcurrentTerminal(threadId, tool)
+		this._fireConcurrentTool(threadId, tool)
 		this._refreshApprovalOrParkedState(threadId, tool.id)
 	}
 
@@ -3526,13 +3543,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	/**
-	 * Fire a terminal tool concurrently (fire-and-forget). The tool starts
-	 * running immediately without blocking the batch processor — the next
-	 * pending tool's approval button appears right away. Tracking via the
-	 * counter + interruptor list ensures abortRunning can cancel all running
-	 * terminals, and the agent loop resumes only when all are resolved.
+	 * Fire a tool concurrently (fire-and-forget). The tool starts running
+	 * immediately without blocking the batch processor — the next pending
+	 * tool's approval button appears right away. Tracking via the counter +
+	 * interruptor list ensures abortRunning can cancel all running tools, and
+	 * the agent loop resumes only when all are resolved.
 	 */
-	private _fireConcurrentTerminal(threadId: string, tool: ToolMessage<ToolName> & { type: 'tool_request' }) {
+	private _fireConcurrentTool(threadId: string, tool: ToolMessage<ToolName> & { type: 'tool_request' }) {
 		const count = (this._concurrentRunningCountOfThreadId.get(threadId) ?? 0) + 1
 		this._concurrentRunningCountOfThreadId.set(threadId, count)
 		this._runConcurrentToolAndCheck(threadId, tool)
@@ -3564,7 +3581,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	/**
-	 * Runs a single concurrently-approved tool, then checks whether the agent
+	 * Runs a single concurrently-started tool, then checks whether the agent
 	 * loop should resume (all tools resolved) or wait (more pending/running).
 	 */
 	private async _runConcurrentToolAndCheck(threadId: string, tool: ToolMessage<ToolName> & { type: 'tool_request' }) {
@@ -3667,12 +3684,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	/**
-	 * Wait for all concurrent terminal tools to finish. Used when resuming the
+	 * Wait for all concurrent tools to finish. Used when resuming the
 	 * agent loop (e.g. after rejection) to ensure concurrent tool results are
 	 * in the message history before sending a new LLM request. Polls the
-	 * counter at 50ms intervals — terminal commands take seconds, so this
-	 * granularity is more than sufficient. Bails early if the thread is
-	 * aborted (stream state becomes undefined).
+	 * counter at 50ms intervals — tools take at least milliseconds and can
+	 * take long, so this granularity is more than sufficient. Bails early if
+	 * the thread is aborted (stream state becomes undefined).
 	 */
 	private async _waitForConcurrentTools(threadId: string) {
 		while ((this._concurrentRunningCountOfThreadId.get(threadId) ?? 0) > 0) {
@@ -3682,8 +3699,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	/**
-	 * Interrupts all concurrently running terminal tools. Called from
-	 * abortRunning so the user's Stop action cancels all running terminals.
+	 * Interrupts all concurrently running tools. Called from abortRunning so
+	 * the user's Stop action cancels every tool still running in the batch.
 	 */
 	private async _interruptConcurrentTools(threadId: string) {
 		const interruptors = this._concurrentInterruptorsOfThreadId.get(threadId)
@@ -3727,13 +3744,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			const { toolName, toolParams, id, content: content_, rawParams, rawParamsStr, mcpServerName } = this.streamState[threadId].toolInfo
 			const content = content_ || this.toolErrMsgs.interrupted
 			this._updateLatestTool(threadId, { role: 'tool', name: toolName, params: toolParams, id, content, rawParams, rawParamsStr, type: 'rejected', result: null, mcpServerName })
+			// A concurrent sibling may still be running while a serial tool holds
+			// the tool state. Stop cancels it too rather than leaving it in flight.
+			await this._interruptConcurrentTools(threadId)
 		}
 		// reject the tool for the user if relevant. `resumeAgent: false` — abortRunning is
 		// a hard stop from the user; we don't want to restart the LLM loop with rejection
 		// feedback (which is what the normal reject-button path does).
 		else if (this.streamState[threadId]?.isRunning === 'awaiting_user') {
-			// Interrupt any concurrently running terminal tools before rejecting
-			// pending ones — otherwise they'd keep running in the background.
+			// Interrupt any concurrently running tools before rejecting pending
+			// ones — otherwise they'd keep running in the background.
 			await this._interruptConcurrentTools(threadId)
 			this.rejectLatestToolRequest(threadId, false)
 		}
@@ -4110,7 +4130,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._storeThread(child.id, child, true)
 		this._setState({ allThreads: { ...this.state.allThreads, [child.id]: child } })
 
-		return { childThreadId: child.id, result: this._runChildThread(child.id, task, effort ? { reasoningEffort: effort } : undefined) }
+		return { childThreadId: child.id, alias: seed.alias, result: this._runChildThread(child.id, task, effort ? { reasoningEffort: effort } : undefined) }
 	}
 
 	/** Children the manager cancelled explicitly, so the rejected path can say `cancelled`. */
@@ -4136,6 +4156,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * run has produced nothing yet.
 	 */
 	private readonly _collectedChildIds = new Set<string>()
+
+	/**
+	 * Children whose run was started or continued in this renderer.
+	 *
+	 * The automatic report-back is for work that ran here and has a fresh outcome to
+	 * hand back. A child from an earlier window reads `interrupted` and is already
+	 * named in the volatile context; it must not attach itself to a later fan-out's
+	 * wake.
+	 */
+	private readonly _sessionChildIds = new Set<string>()
 
 	collectSubagents(request: CollectSubagentsRequest): { promise: Promise<CollectedSubagent[]>, interrupt: () => void } {
 		// Resolution is synchronous and throws, so a bad handle is an ordinary tool error
@@ -4352,6 +4382,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// That is what makes a spawn-and-stop fan-out finish without the user poking it.
 		const uncollected = this._childrenOf(parentThreadId)
 			.filter(child => child.archivedAt === undefined)
+			.filter(child => this._sessionChildIds.has(child.id))
 			.filter(child => !this._collectedChildIds.has(child.id))
 			.map(child => ({
 				alias: child.alias ?? '',
@@ -4380,40 +4411,52 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				}
 			}
 		}
-		this._deliverWake(parentThreadId, wakeMessageOf(entries))
+		this._deliverWake(parentThreadId, entries)
 	}
 
 	/**
-	 * Start the wake turn, or queue it behind whatever is happening.
+	 * Create a wake turn's input, or attach it to the next turn when one starts.
 	 *
-	 * Queuing is not a fallback: a wake that arrives mid-run must never be injected into it,
-	 * and the queue already drains one message per idle end — exactly the delivery order the
-	 * contract asks for.
+	 * A wake is not a queued user message: it lives in its own list, batches that fire
+	 * while the run is active join that list, and the whole list is delivered together
+	 * at the next idle boundary. If the user has a queued message by then the wake
+	 * rides that message (user text first); otherwise it starts a wake turn directly.
 	 */
-	private _deliverWake(threadId: string, text: string): void {
-		const running = this.streamState[threadId]?.isRunning
-		if (running !== undefined && running !== 'idle') {
-			// A report is the answer to the turn already waiting, so it rides the FIRST queued
-			// message: that is the next turn, and replacing it in place keeps the rest of the
-			// queue in order. Queued separately it would be spent on a later turn and read as
-			// a reply to the user rather than an answer to what they already asked.
-			const queue = this._queuedMessagesOfThreadId.get(threadId) ?? []
-			const first = queue[0]
-			if (first && !first.userMessage.includes('<wake')) {
-				queue[0] = { ...first, userMessage: `${first.userMessage}\n\n${text}` }
-				this._onDidChangeQueuedMessage.fire({ threadId })
-			} else if (first) {
-				// The head already carries a report from an earlier batch: extend that block so
-				// one turn still carries one report, and the queue order is untouched.
-				queue[0] = { ...first, userMessage: `${first.userMessage}\n\n${text.replace(/^<wake[^>]*>\n?/, '')}` }
-				this._onDidChangeQueuedMessage.fire({ threadId })
-			} else {
-				this.queueUserMessage(threadId, { userMessage: text, chatSelections: [], pendingImageBytes: new Map() })
-			}
-			return
-		}
-		this.addUserMessageAndStreamResponse({ userMessage: text, threadId }).catch(error => {
-			console.error('[wake] the wake turn could not start:', error)
+	private _deliverWake(threadId: string, entries: WakeMessageEntry[]): void {
+		const pending = this._pendingWakesOfThreadId.get(threadId)
+		this._pendingWakesOfThreadId.set(threadId, pending ? [...pending, ...entries] : [...entries])
+		this._drainNextQueuedTurn(threadId)
+	}
+
+	/**
+	 * Start the next turn once the thread is idle: the head of the user queue, with any
+	 * pending wake entries appended to it, or a wake turn by itself when the queue is
+	 * empty. Fire-and-forget; a wake arriving during the start waits for the next idle
+	 * boundary instead of starting a second run.
+	 */
+	private _drainNextQueuedTurn(threadId: string): void {
+		if (this.streamState[threadId]?.isRunning !== undefined) return
+		if (this._startingNextTurnOfThreadId.has(threadId)) return
+		const head = this._queuedMessagesOfThreadId.get(threadId)?.[0]
+		const wakes = this._pendingWakesOfThreadId.get(threadId)
+		if (!head && !wakes?.length) return
+		if (head) this.removeQueuedMessage(threadId, head.id)
+		if (wakes?.length) this._pendingWakesOfThreadId.delete(threadId)
+		const wakeText = wakes?.length ? wakeMessageOf(wakes) : ''
+		const userMessage = head
+			? (wakeText ? head.userMessage + '\n\n' + wakeText : head.userMessage)
+			: wakeText
+		this._startingNextTurnOfThreadId.add(threadId)
+		this.addUserMessageAndStreamResponse({
+			userMessage,
+			_chatSelections: head?.chatSelections,
+			threadId,
+			_pendingImageBytes: head?.pendingImageBytes,
+			modelSelectionOptionsOverride: head?.modelSelectionOptionsOverride,
+		}).catch(error => {
+			console.error('[turn] the next queued turn could not start:', error)
+		}).finally(() => {
+			this._startingNextTurnOfThreadId.delete(threadId)
 		})
 	}
 
@@ -4491,12 +4534,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// A running child cannot be steered yet: the message would either queue behind the
 		// current turn or start a second run on the same thread, and neither is what
 		// "continue this child" means. Refusing says so; steering between its tool calls is
-		// M4, and a queue nothing reads would be worse than the refusal.
-		if (this.streamState[child.id]?.isRunning !== undefined) {
+		// M4, and a queue nothing reads would be worse than the refusal. `_runningChildIds`
+		// covers the window between this return and the child's first stream state.
+		if (this._statusOfChild(child) === 'running' || this.streamState[child.id]?.isRunning !== undefined) {
 			throw new Error(`"${child.alias ?? child.id}" is still running, so there is no idle turn to continue. Collect it with collect_subagent, or cancel_subagent first if the work is no longer wanted.`)
 		}
 
-		return { childThreadId: child.id, result: this._runChildThread(child.id, message) }
+		return { childThreadId: child.id, alias: child.alias ?? '', result: this._runChildThread(child.id, message) }
 	}
 
 
@@ -4595,6 +4639,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Recorded before the first await, so a collect dispatched in the same tick as the
 		// spawn sees `running` rather than a child with no run at all.
 		this._runningChildIds.add(childThreadId)
+		this._sessionChildIds.add(childThreadId)
 		this._collectedChildIds.delete(childThreadId)
 		const runSelection = this._threadModelSelection(childThreadId)
 		if (runSelection) this._recordChildRunModel(childThreadId, runSelection)
@@ -4848,7 +4893,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		// When resuming without callThisToolFirst (e.g. after rejection or after
 		// all concurrent tools finished), wait for any still-running concurrent
-		// terminal tools so their results are in history before the next LLM call.
+		// tools so their results are in history before the next LLM call.
 		// Only check for abort if we were actually waiting for concurrent tools —
 		// a fresh user message has streamState === undefined at this point and
 		// should NOT be treated as an abort.
@@ -5299,9 +5344,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 				// call tool(s) if there are any. Batched / parallel tool emissions are handled
 				// by pre-adding every tool as a `tool_request` (with batchIndex/batchSize so the
-				// UI can render "(1/N)" prefixes), then running them serially. Any tool may pause
-				// for user approval; if that happens the remaining tools in the batch stay as
-				// pending tool_requests, visible to the user as stacked progress rows.
+				// UI can render "(1/N)" prefixes), then starting them in order: approval-free
+				// tools with a follower fire concurrently, while writes and approval-gated tools
+				// stay serial. Any tool may pause for user approval; if that happens the remaining
+				// tools in the batch stay as pending tool_requests, visible to the user as stacked
+				// progress rows.
 				if (toolCalls.length > 0) {
 					const mcpTools = this._mcpService.getMCPTools()
 					const batchSize = toolCalls.length
@@ -5376,22 +5423,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		}
 
 		// A message queued mid-run goes out as the next turn now (even on a
-		// background thread — dots/notifications cover it). Only on fully-idle
-		// ends: approval-parked ends keep the queue for after the resume.
-		// Fire-and-forget so this run's completion (notification, unread)
-		// isn't held back by the follow-up turn.
+		// background thread — dots/notifications cover it), with any wake that
+		// collected during the run appended to it, or as a wake turn of its own.
+		// Only on fully-idle ends: approval-parked ends keep both waits for after
+		// the resume. Fire-and-forget so this run's completion (notification,
+		// unread) isn't held back by the follow-up turn.
 		if (isRunningWhenEnd === undefined) {
-			const head = this._queuedMessagesOfThreadId.get(threadId)?.[0]
-			if (head) {
-				this.removeQueuedMessage(threadId, head.id)
-				this.addUserMessageAndStreamResponse({
-					userMessage: head.userMessage,
-					_chatSelections: head.chatSelections,
-					threadId,
-					_pendingImageBytes: head.pendingImageBytes,
-					modelSelectionOptionsOverride: head.modelSelectionOptionsOverride,
-				}).catch(e => { console.error('Error while sending queued message:', e) })
-			}
+			this._drainNextQueuedTurn(threadId)
 		}
 
 		// capture number of messages sent
@@ -6875,6 +6913,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Clean up stream state and throttle scheduler to prevent memory leaks
 		delete this.streamState[threadId]
 		this._stepStartedAtOfThreadId.delete(threadId)
+		this._pendingWakesOfThreadId.delete(threadId)
+		this._startingNextTurnOfThreadId.delete(threadId)
+		this._sessionChildIds.delete(threadId)
+		this._collectedChildIds.delete(threadId)
 		const throttleEntry = this._streamTextThrottle.get(threadId)
 		if (throttleEntry) {
 			throttleEntry.scheduler.dispose()
@@ -7769,20 +7811,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			if (this.streamState[threadId]?.llmInfo === compactionLlmInfo) this._setStreamState(threadId, undefined)
 
 			// A message typed while compaction ran waits in the queue, exactly as
-			// it does during a run: send the head now that the thread is idle.
-			// Fire-and-forget, so the caller's completion isn't held back by it.
-			// Skipped by the proactive pass, which is mid-turn and about to send.
-			const head = handOffQueuedMessage ? this._queuedMessagesOfThreadId.get(threadId)?.[0] : undefined
-			if (head) {
-				this.removeQueuedMessage(threadId, head.id)
-				this.addUserMessageAndStreamResponse({
-					userMessage: head.userMessage,
-					_chatSelections: head.chatSelections,
-					threadId,
-					_pendingImageBytes: head.pendingImageBytes,
-					modelSelectionOptionsOverride: head.modelSelectionOptionsOverride,
-				}).catch(e => { console.error('Error while sending queued message after compaction:', e) })
-			}
+			// it does during a run: send it (with any collected wake) now that the
+			// thread is idle. Fire-and-forget, so the caller's completion isn't held
+			// back by it. Skipped by the proactive pass, which is mid-turn and about
+			// to send.
+			if (handOffQueuedMessage) this._drainNextQueuedTurn(threadId)
 
 			return { status: 'compacted' }
 		} catch (e) {

@@ -3,7 +3,7 @@ import { RawMCPToolCall } from './mcpServiceTypes.js';
 import { Edit } from './editCodeServiceTypes.js';
 import { SnakeCaseKeys } from './prompt/prompts.js';
 import { RawToolParamsObj } from './sendLLMMessageTypes.js';
-import type { ChildThreadSummary, SubagentOutcome, SubagentStatus } from './childThreadLinkage.js';
+import type { ChildThreadSummary, SubagentStatus } from './childThreadLinkage.js';
 // Type-only: `voidSettingsTypes` imports the approval types from here, so a value
 // import would close a runtime cycle. Erased at compile time, and `ChatMode` is a
 // string union, so nothing about this file is worse for it.
@@ -353,12 +353,10 @@ export type BuiltinToolResultType = {
 	// --- skills ---
 	'load_skill': { content: string },
 	// --- delegation ---
-	// The bounded result the parent receives. Not the child's transcript — see
-	// `SubagentOutcome`.
+	// The handle both delegation entry points return immediately. The report is not
+	// in the tool result: it arrives through collect_subagent or the automatic wake.
 	'run_subagent': { childThreadId: string, alias: string, status: 'running' },
-	// Same contract: continuing a child reports how *that* turn ended, not a
-	// different shape the parent would have to learn.
-	'send_message': SubagentOutcome,
+	'send_message': { childThreadId: string, alias: string, status: 'running' },
 	'list_children': { children: ChildThreadSummary[] },
 	// One entry per handle asked for, in the same order. 'running' is not a terminal
 	// status: it means the timeout expired, or 0 was asked for.
