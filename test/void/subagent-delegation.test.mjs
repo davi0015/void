@@ -1497,6 +1497,8 @@ describe('subagent delegation', () => {
 	test('a settled child reports back with no rule armed', async (t) => {
 		await h.withScenario('subagent/report-back', async (s) => {
 			const parent = await scenario(s.page)
+			// The chip shows the *visible* chat's children: make the parent current.
+			await s.page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), parent.id)
 			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
 
 			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: 'solo', task: 'TASK-SOLO', toolId: 'call-auto-spawn' })
@@ -1505,6 +1507,14 @@ describe('subagent delegation', () => {
 			// Nothing was armed: the report must come back anyway.
 			const rules = await s.page.evaluate((id) => globalThis.__voidChatThreadService.listWakeRules(id), parent.id)
 			assert.equal(rules.length, 0, 'a spawn must not need to arm anything')
+
+			// The composer says so, in the row where the chat's state lives.
+			const chip = await waitFor(async () => s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-running-subagents]')
+				return el ? (el.textContent ?? '').trim() : null
+			}), { tries: 100, ms: 100 })
+			t.diagnostic(`running chip: ${JSON.stringify(chip)}`)
+			assert.equal(chip, '1 running', 'the composer must show the running child')
 
 			await s.page.evaluate((threadId) => {
 				globalThis.__voidChatThreadService._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' })
@@ -1521,6 +1531,9 @@ describe('subagent delegation', () => {
 			assert.ok(wakeTurn, 'the child settled and the parent was not woken')
 			assert.match(wakeTurn, /rule="auto"/)
 			assert.match(wakeTurn, /<report>/, 'the wake did not carry the report')
+
+			// Settled: the chip is gone, and the row is back to controls only.
+			assert.ok(await waitFor(async () => s.page.evaluate(() => !document.querySelector('[data-void-running-subagents]')), { tries: 100, ms: 100 }), 'the running chip must clear when the child settles')
 		})
 	})
 

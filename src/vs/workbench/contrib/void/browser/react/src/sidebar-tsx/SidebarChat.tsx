@@ -314,6 +314,46 @@ const ChatModeDropdown = ({ className }: { className: string }) => {
 // picks one behaves exactly as before roles existed. Unlike the model and the rules,
 // the role is read fresh on every request, so switching here changes the prompt on the
 // next message rather than at the next compaction.
+// How many subagents of this chat are running, in the composer row beside the setting
+// chips: "two of my children are working" is a fact about this chat, and that row is
+// where the chat's state is written. One dot and a count on purpose � the aliases and
+// what each child is doing live in the tooltip, so an idle row costs nothing and a busy
+// one costs about eight characters.
+const RunningSubagentsChip = () => {
+	const accessor = useAccessor()
+	const chatThreadsService = accessor.get('IChatThreadService')
+	const chatThreadsState = useChatThreadsState()
+	const threadId = chatThreadsState.currentThreadId
+	// Re-render on stream transitions: `running` is derived from the stream state, not
+	// written on the thread, so nothing else in this component would notice a child
+	// starting or finishing.
+	useChatThreadsStreamState(threadId ?? '')
+
+	const running = threadId ? chatThreadsService.listChildThreads(threadId).filter(child => child.running) : []
+	if (running.length === 0) return null
+
+	const detail = running
+		.map(child => {
+			const step = child.current
+			const what = step ? (step.tool ?? step.detail ?? step.phase) : 'working'
+			const secs = step ? Math.max(1, Math.round(step.elapsedMs / 1000)) : null
+			return `${child.alias ?? 'subagent'} � ${what}${secs ? ` (${secs}s)` : ''}`
+		})
+		.join('\n')
+
+	return <div
+		data-void-running-subagents={running.length}
+		className='flex items-center gap-1 shrink-0 text-xs text-void-fg-3 select-none'
+		title={detail}
+		data-tooltip-id='void-tooltip'
+		data-tooltip-content={detail}
+		data-tooltip-place='top'
+	>
+		<span className='size-1.5 rounded-full bg-blue-500 animate-pulse' />
+		<span className='whitespace-nowrap'>{running.length} running</span>
+	</div>
+}
+
 const ChatRoleDropdown = ({ className }: { className: string }) => {
 	const accessor = useAccessor()
 
@@ -1016,6 +1056,7 @@ export const VoidChatArea: React.FC<VoidChatAreaProps> = ({
 						{featureName === 'Chat' && <ChatModeDropdown className='text-xs text-void-fg-3 bg-void-bg-1 border border-void-border-2 rounded py-0.5 px-1' />}
 						{featureName === 'Chat' && <ThreadPermissionDropdown className='text-xs text-void-fg-3 bg-void-bg-1 border border-void-border-2 rounded py-0.5 px-1' />}
 						{featureName === 'Chat' && <ChatRoleDropdown className='text-xs text-void-fg-3 bg-void-bg-1 border border-void-border-2 rounded py-0.5 px-1' />}
+						{featureName === 'Chat' && <RunningSubagentsChip />}
 						<div className='flex flex-wrap items-center gap-x-1.5 gap-y-1 flex-auto min-w-0'>
 							<ReasoningOptionSlider featureName={featureName} threadOptions={threadReasoningOptions} onChangeThreadOptions={onChangeThreadReasoningOptions} />
 							<ModelDropdown featureName={featureName} className='text-xs text-void-fg-3 bg-void-bg-1 rounded flex-auto min-w-0' />
