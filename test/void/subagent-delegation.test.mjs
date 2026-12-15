@@ -1493,4 +1493,62 @@ describe('subagent delegation', () => {
 			await second.close()
 		}
 	})
+
+	test('a settled child reports back with no rule armed', async (t) => {
+		await h.withScenario('subagent/report-back', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: 'solo', task: 'TASK-SOLO', toolId: 'call-auto-spawn' })
+			assert.equal(spawned.rowType, 'success', `spawn failed: ${JSON.stringify(spawned)}`)
+
+			// Nothing was armed: the report must come back anyway.
+			const rules = await s.page.evaluate((id) => globalThis.__voidChatThreadService.listWakeRules(id), parent.id)
+			assert.equal(rules.length, 0, 'a spawn must not need to arm anything')
+
+			await s.page.evaluate((threadId) => {
+				globalThis.__voidChatThreadService._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' })
+			}, parent.id)
+			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-SOLO')), 'the child was never held')
+
+			const wakeTurn = await waitFor(async () => {
+				const texts = await s.page.evaluate((threadId) => globalThis.__voidChatThreadService.state.allThreads[threadId].messages
+					.filter(m => m.role === 'user')
+					.map(m => m.displayContent ?? m.content ?? ''), parent.id)
+				return texts.find(text => text.includes('<wake')) ?? null
+			}, { tries: 200, ms: 100 })
+			t.diagnostic(`report-back turn: ${JSON.stringify(wakeTurn)}`)
+			assert.ok(wakeTurn, 'the child settled and the parent was not woken')
+			assert.match(wakeTurn, /rule="auto"/)
+			assert.match(wakeTurn, /<report>/, 'the wake did not carry the report')
+		})
+	})
+
+	test('a report joins the first queued message instead of queueing behind it', async (t) => {
+		await h.withScenario('subagent/queue-merge', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: 'solo', task: 'TASK-QUEUE', toolId: 'call-queue-spawn' })
+			assert.equal(spawned.rowType, 'success', `spawn failed: ${JSON.stringify(spawned)}`)
+
+			await s.page.evaluate((threadId) => {
+				const svc = globalThis.__voidChatThreadService
+				svc.queueUserMessage(threadId, { userMessage: 'QUEUED-ASK', chatSelections: [], pendingImageBytes: new Map() })
+				svc._setStreamState(threadId, { isRunning: 'LLM', interrupt: 'not_needed' })
+			}, parent.id)
+
+			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-QUEUE')), 'the child was never held')
+			const head = await waitFor(async () => {
+				const queued = await s.page.evaluate((id) => globalThis.__voidChatThreadService.getQueuedMessages(id).map(m => m.userMessage), parent.id)
+				const first = queued[0] ?? ''
+				return first.includes('<wake') ? { count: queued.length, first } : null
+			}, { tries: 200, ms: 100 })
+			t.diagnostic(`queued after settle: ${JSON.stringify(head)}`)
+			assert.ok(head, 'the report was not merged into the queued message')
+			assert.equal(head.count, 1, 'the report must not add a second queued message')
+			assert.ok(head.first.indexOf('QUEUED-ASK') < head.first.indexOf('<wake'), 'the report must follow the user text')
+			assert.equal((head.first.match(/<wake/g) ?? []).length, 1, 'exactly one report block')
+		})
+	})
 })
