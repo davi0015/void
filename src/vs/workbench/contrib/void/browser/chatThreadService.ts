@@ -2498,9 +2498,52 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			? this.state.currentThreadId
 			: undefined
 
-		const newState = {
+		const previousThreadId = this.state.currentThreadId
+		const previousCurrentThread = this.state.allThreads[previousThreadId]
+
+		let newState = {
 			...this.state,
 			...state
+		}
+
+		// The mount-info promise speaks for the current thread view's DOM. It has to be
+		// replaced when that view is about to change — the current thread switched, or its
+		// messages changed — and only then. Replacing it on every state write also replaced
+		// the current thread object, so a message appended in a background child re-rendered
+		// the visible (possibly very long) transcript; with six long-running subagents that
+		// was several full transcript renders a second. Fold the fresh mount info into the
+		// state about to be announced instead of writing it through a second _setState, so
+		// one change is one notification and one render.
+		const currentThreadId = newState.currentThreadId
+		const currentThread = newState.allThreads[currentThreadId]
+		const switchedThread = currentThreadId !== previousThreadId
+		const currentMessagesChanged = currentThread !== undefined
+			&& previousCurrentThread !== undefined
+			&& currentThread !== previousCurrentThread
+			&& currentThread.messages !== previousCurrentThread.messages
+		if (!doNotRefreshMountInfo && currentThread
+			&& (switchedThread || currentMessagesChanged || currentThread.state.mountedInfo === undefined)) {
+			let whenMountedResolver: (w: WhenMounted) => void
+			const whenMountedPromise = new Promise<WhenMounted>((res) => whenMountedResolver = res)
+			const mountedInfo = {
+				whenMounted: whenMountedPromise,
+				mountedIsResolvedRef: { current: false },
+				_whenMountedResolver: (w: WhenMounted) => {
+					whenMountedResolver(w)
+					const mountInfo = this.state.allThreads[currentThreadId]?.state.mountedInfo
+					if (mountInfo) mountInfo.mountedIsResolvedRef.current = true
+				},
+			}
+			newState = {
+				...newState,
+				allThreads: {
+					...newState.allThreads,
+					[currentThreadId]: {
+						...currentThread,
+						state: { ...currentThread.state, mountedInfo },
+					},
+				},
+			}
 		}
 
 		this.state = newState
@@ -2538,30 +2581,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			}
 
 		}
-
-
-		// if we did not just set the state to true, set mount info
-		if (doNotRefreshMountInfo) return
-
-		let whenMountedResolver: (w: WhenMounted) => void
-		const whenMountedPromise = new Promise<WhenMounted>((res) => whenMountedResolver = res)
-
-		this._setThreadState(threadId, {
-			mountedInfo: {
-				whenMounted: whenMountedPromise,
-				mountedIsResolvedRef: { current: false },
-				_whenMountedResolver: (w: WhenMounted) => {
-					whenMountedResolver(w)
-					const mountInfo = this.state.allThreads[threadId]?.state.mountedInfo
-					if (mountInfo) mountInfo.mountedIsResolvedRef.current = true
-				},
-			}
-		}, true) // do not trigger an update
-
-
-
 	}
-
 
 	private _setStreamState(threadId: string, state: ThreadStreamState[string]) {
 		// Any non-throttled state transition (tool, idle, error, undefined, etc.)
