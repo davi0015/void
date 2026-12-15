@@ -3,7 +3,7 @@
  *  Licensed under the Apache License, Version 2.0. See LICENSE.txt for more information.
  *--------------------------------------------------------------------------------------*/
 
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { MCPUserState, RefreshableProviderName, SettingsOfProvider } from '../../../../../../../workbench/contrib/void/common/voidSettingsTypes.js'
 import { DisposableStore, IDisposable } from '../../../../../../../base/common/lifecycle.js'
 import { VoidSettingsState } from '../../../../../../../workbench/contrib/void/common/voidSettingsService.js'
@@ -388,10 +388,29 @@ export const useChatThread = (threadId: string) => {
  * changes, so a token from another thread does not re-render the row.
  */
 export const useChildThreadByAlias = (parentThreadId: string | undefined, alias: string | undefined) => {
-	const find = (state: ThreadsState): ThreadType | undefined =>
-		!parentThreadId || !alias
-			? undefined
-			: Object.values(state.allThreads).find(t => t !== undefined && t.parentThreadId === parentThreadId && t.alias === alias)
+	// onDidChangeCurrentThread fires on EVERY state change (every message append and
+	// stream tick, for every thread), so this listener runs constantly. The alias→id
+	// mapping is stable, so resolve it once and read the child from the map directly
+	// afterwards — the previous linear scan over allThreads per tick per mounted
+	// delegation row was a major cost in large orchestration threads.
+	const childIdRef = useRef<string | undefined>(undefined)
+	const find = (state: ThreadsState): ThreadType | undefined => {
+		const cachedId = childIdRef.current
+		if (cachedId !== undefined) {
+			const cached = state.allThreads[cachedId]
+			if (cached !== undefined && cached.parentThreadId === parentThreadId && cached.alias === alias)
+				return cached
+			childIdRef.current = undefined
+		}
+		if (!parentThreadId || !alias) return undefined
+		for (const t of Object.values(state.allThreads)) {
+			if (t !== undefined && t.parentThreadId === parentThreadId && t.alias === alias) {
+				childIdRef.current = t.id
+				return t
+			}
+		}
+		return undefined
+	}
 	const [thread, setThread] = useState<ThreadType | undefined>(() => find(chatThreadsState))
 	useEffect(() => {
 		setThread(find(chatThreadsState))

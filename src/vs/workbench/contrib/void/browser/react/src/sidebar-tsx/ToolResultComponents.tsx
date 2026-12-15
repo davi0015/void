@@ -5,7 +5,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { useAccessor, useChatThread, useChildThreadByAlias, useChatThreadsStreamState, useSettingsState } from '../util/services.js';
+import { useAccessor, useChatThread, useChildThreadByAlias, useSettingsState } from '../util/services.js';
 
 import { ChatMarkdownRender, getApplyBoxId } from '../markdown/ChatMarkdownRender.js';
 import { URI } from '../../../../../../../base/common/uri.js';
@@ -1016,7 +1016,10 @@ const CommandTool = ({ toolMessage, type, threadId }: { threadId: string } & ({
 	const title = getTitle(toolMessage)
 	const { desc1, desc1Info } = toolNameToDesc(toolMessage.name, toolMessage.params, accessor)
 	const icon = null
-	const streamState = useChatThreadsStreamState(threadId)
+	// NOTE: this component must NOT subscribe to stream state. An earlier version called
+	// useChatThreadsStreamState here without reading it, which re-rendered every mounted
+	// run_command card on every stream tick of the thread — one of the causes of the
+	// multi-second synchronous renders in large orchestration threads.
 
 	const divRef = useRef<HTMLDivElement | null>(null)
 
@@ -1181,7 +1184,15 @@ const subagentStatusOf = (child: { resultStatus?: string } | undefined): { label
 }
 
 const childActivityOf = (child: { messages?: readonly any[] } | undefined, accessor: any): string | undefined => {
-	const lastTool = child?.messages?.slice().reverse().find((m: any) => m?.role === 'tool')
+	// Runs on every render of every delegation row while a child streams — scan
+	// backwards in place rather than copying the child's whole message array
+	// (slice().reverse() allocated an O(n) copy per render).
+	const messages = child?.messages
+	if (!messages) return undefined
+	let lastTool: any = undefined
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i]?.role === 'tool') { lastTool = messages[i]; break }
+	}
 	if (!lastTool) return undefined
 	// A tool name with no entry would call `undefined(...)` and take the renderer down with
 	// it — the map is exhaustive over `BuiltinToolName` in the type system, but this runs on
