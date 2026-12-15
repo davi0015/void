@@ -225,6 +225,12 @@ export type ThreadType = {
 	 */
 	roleName?: string;
 	/**
+	 * When this thread was archived through `archive_subagent`. A child keeps its thread,
+	 * its history and its report; it stops appearing in `list_children` unless archived
+	 * children are asked for, and it is not reported back. Absent on every user thread.
+	 */
+	archivedAt?: number;
+	/**
 	 * Model-selection options this thread runs with when a send does not supply its own:
 	 * `reasoningEffort` today, which is what a parent routes a subagent with. Persisted,
 	 * so a continued child keeps the level it was spawned with.
@@ -841,7 +847,7 @@ export interface IChatThreadService {
 	 */
 	continueSubagent(request: ContinueSubagentRequest): StartedSubagent;
 	/** The children of a thread, read from their stored linkage. */
-	listChildThreads(parentThreadId: string): ChildThreadSummary[];
+	listChildThreads(parentThreadId: string, opts?: { includeArchived?: boolean }): ChildThreadSummary[];
 
 	/** Stop a child's current turn. Reached from the parent's interrupt cascade. */
 	interruptSubagent(childThreadId: string): void;
@@ -851,6 +857,9 @@ export interface IChatThreadService {
 
 	/** Stop one child, keeping its files. Throws when it is not running. */
 	cancelSubagent(request: CancelSubagentRequest): { childThreadId: string, status: SubagentStatus }
+
+	/** Hide a settled child from `list_children`; refuses a running one. */
+	archiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archivedAt: number }
 
 	/** Arm a wake rule; it starts a turn by itself when the watched children settle. */
 	addWakeRule(request: AddWakeRuleRequest): WakeRuleView
@@ -4106,6 +4115,20 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return results
 	}
 
+	archiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archivedAt: number } {
+		const child = this._childOf(request.parentThreadId, request)
+		const who = child.alias ?? child.id
+		if (this._statusOfChild(child) === 'running') {
+			throw new Error('"' + who + '" is still running, so it cannot be archived. Collect it, cancel it, or wait for its report: an archived running child would be hidden from list_children while it still works.')
+		}
+		if (child.archivedAt !== undefined) return { childThreadId: child.id, archivedAt: child.archivedAt }
+		const archivedAt = Date.now()
+		const updated: ThreadType = { ...child, archivedAt }
+		this._storeThread(child.id, updated)
+		this._setState({ allThreads: { ...this.state.allThreads, [child.id]: updated } })
+		return { childThreadId: child.id, archivedAt }
+	}
+
 	cancelSubagent(request: CancelSubagentRequest): { childThreadId: string, status: SubagentStatus } {
 		const child = this._childOf(request.parentThreadId, request)
 		const running = this.streamState[child.id]?.isRunning !== undefined
@@ -4263,6 +4286,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// turn carries them — part of the same turn when a rule fired, never a second one.
 		// That is what makes a spawn-and-stop fan-out finish without the user poking it.
 		const uncollected = this._childrenOf(parentThreadId)
+			.filter(child => child.archivedAt === undefined)
 			.filter(child => !this._collectedChildIds.has(child.id))
 			.map(child => ({
 				alias: child.alias ?? '',
@@ -4418,8 +4442,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * recovering handles after a compaction needs to recognise *which* child it is
 	 * looking at, and an id is not something a model can recognise.
 	 */
-	listChildThreads(parentThreadId: string): ChildThreadSummary[] {
-		const children = this._childrenOf(parentThreadId)
+	listChildThreads(parentThreadId: string, opts?: { includeArchived?: boolean }): ChildThreadSummary[] {
+		const children = this._childrenOf(parentThreadId).filter(child => opts?.includeArchived === true || child.archivedAt === undefined)
 		return children.map(child => {
 			const firstUser = child.messages.find(m => m.role === 'user')
 			// Reported the way collect reports it, so the two tools cannot disagree about a
@@ -4428,6 +4452,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// arrive.
 			const status = this._statusOfChild(child)
 			return {
+				archived: child.archivedAt !== undefined,
 				childThreadId: child.id,
 				alias: child.alias ?? null,
 				running: status === 'running',
@@ -4455,7 +4480,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * carries the state of the work it left running (design §3).
 	 */
 	private _childrenForVolatile(threadId: string): VolatileSubagent[] | undefined {
-		const children = this._childrenOf(threadId)
+		const children = this._childrenOf(threadId).filter(child => child.archivedAt === undefined)
 		if (children.length === 0) return undefined
 		return children.map(child => ({
 			alias: child.alias ?? child.id,
@@ -7828,8 +7853,8 @@ class DelegationService implements IDelegationService {
 		return this._chatThreadService.continueSubagent(request)
 	}
 
-	listChildren(parentThreadId: string): ChildThreadSummary[] {
-		return this._chatThreadService.listChildThreads(parentThreadId)
+	listChildren(parentThreadId: string, opts?: { includeArchived?: boolean }): ChildThreadSummary[] {
+		return this._chatThreadService.listChildThreads(parentThreadId, opts)
 	}
 
 
@@ -7839,6 +7864,10 @@ class DelegationService implements IDelegationService {
 
 	cancelSubagent(request: CancelSubagentRequest): { childThreadId: string, status: SubagentStatus } {
 		return this._chatThreadService.cancelSubagent(request)
+	}
+
+	archiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archivedAt: number } {
+		return this._chatThreadService.archiveSubagent(request)
 	}
 
 	interruptSubagent(childThreadId: string): void {

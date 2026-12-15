@@ -82,7 +82,7 @@ export const toolApprovalTypes = new Set<ToolApprovalType>([
 // not a consequence of the approval table above: delegation needs no approval, so
 // graded by approval alone it would land with the read-only tools and let a `gather`
 // investigation spawn a child that can write. What separates them is what they *do*.
-export const delegationToolNames = new Set<BuiltinToolName>(['run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent', 'wake', 'list_wakes', 'cancel_wake'])
+export const delegationToolNames = new Set<BuiltinToolName>(['run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent', 'archive_subagent', 'wake', 'list_wakes', 'cancel_wake'])
 
 
 // ===== Rungs: which tools a mode is offered =====
@@ -117,7 +117,7 @@ export const levelOfBuiltinToolName: { [T in BuiltinToolName]: ToolLevel } = {
 	'write_scratch': 2, 'delete_scratch': 2,
 	'run_command': 2, 'run_persistent_command': 2, 'open_persistent_terminal': 2, 'kill_persistent_terminal': 2,
 	// --- 3: starts or steers another agent ---
-	'run_subagent': 3, 'send_message': 3, 'list_children': 3, 'collect_subagent': 3, 'cancel_subagent': 3,
+	'run_subagent': 3, 'send_message': 3, 'list_children': 3, 'collect_subagent': 3, 'cancel_subagent': 3, 'archive_subagent': 3,
 	// Wakes are delegation observed later rather than a new kind of effect: arming one
 	// starts nothing, and the turn it starts is gated like any other turn.
 	'wake': 3, 'list_wakes': 3, 'cancel_wake': 3,
@@ -287,7 +287,7 @@ export type BuiltinToolCallParams = {
 	// what the parent coined and can carry in prose, and the id is what `list_children`
 	// returns after a compaction has eaten the alias. Exactly one is required.
 	'send_message': { childThreadId: string | null, alias: string | null, message: string },
-	'list_children': {},
+	'list_children': { includeArchived?: boolean },
 	// The join. Handles are ids or aliases; the timeout bounds the wait and 0 reads the
 	// current status without waiting. Omitted handles are refused rather than defaulted
 	// to everything uncollected, which needs a delivered flag to be well defined.
@@ -303,6 +303,7 @@ export type BuiltinToolCallParams = {
 	'cancel_wake': { wakeId: string },
 	// The escape. Same addressing as send_message, scoped to the caller's own children.
 	'cancel_subagent': { childThreadId: string | null, alias: string | null },
+	'archive_subagent': { childThreadId: string | null, alias: string | null },
 }
 
 // One child as collect_subagent reports it. 'status' widens SubagentStatus with
@@ -366,6 +367,7 @@ export type BuiltinToolResultType = {
 	'list_wakes': { wakes: WakeRuleView[] },
 	'cancel_wake': { wakeId: string, cancelled: true },
 	'cancel_subagent': { childThreadId: string, status: SubagentStatus },
+	'archive_subagent': { childThreadId: string, archivedAt: number },
 }
 
 

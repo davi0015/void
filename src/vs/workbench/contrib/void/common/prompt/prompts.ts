@@ -170,7 +170,7 @@ export const builtinToolNames: BuiltinToolName[] = [
 	'edit_file', 'rewrite_file', 'write_scratch', 'delete_scratch',
 	'run_command', 'run_persistent_command', 'open_persistent_terminal', 'kill_persistent_terminal', 'read_terminal',
 	'fetch_url', 'semantic_search', 'search_history', 'load_skill',
-	'run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent',
+	'run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent', 'archive_subagent',
 	'wake', 'list_wakes', 'cancel_wake',
 ]
 const toolNamesSet = new Set<string>(builtinToolNames)

@@ -137,7 +137,7 @@ export interface IDelegationService {
 	 * because the caller's memory is a conversation that may have been compacted. This
 	 * is a correctness affordance, not a convenience.
 	 */
-	listChildren(parentThreadId: string): ChildThreadSummary[]
+	listChildren(parentThreadId: string, opts?: { includeArchived?: boolean }): ChildThreadSummary[]
 
 
 	/**
@@ -161,6 +161,9 @@ export interface IDelegationService {
 
 	/** Stop one child, keeping its files. Throws when it is not running. */
 	cancelSubagent(request: CancelSubagentRequest): { childThreadId: string, status: SubagentStatus }
+
+	/** Hide a settled child from `list_children`; refuses a running one. */
+	archiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archivedAt: number }
 
 	/**
 	 * Arm a wake rule: a turn starts by itself when the watched children settle.

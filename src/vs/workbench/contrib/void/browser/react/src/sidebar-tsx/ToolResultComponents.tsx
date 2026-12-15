@@ -605,6 +605,11 @@ const toolNameToDesc = (toolName: BuiltinToolName, _toolParams: BuiltinToolCallP
 				desc1Info: `wait up to ${toolParams.timeoutSeconds}s`,
 			}
 		},
+		'archive_subagent': () => {
+			const toolParams = _toolParams as BuiltinToolCallParams['archive_subagent']
+			const who = toolParams.alias ? '"' + toolParams.alias + '"' : (toolParams.childThreadId ?? '')
+			return { desc1: who }
+		},
 		'cancel_subagent': () => {
 			const toolParams = _toolParams as BuiltinToolCallParams['cancel_subagent']
 			const who = toolParams.alias ? `"${toolParams.alias}"` : (toolParams.childThreadId ?? '')
@@ -2113,6 +2118,16 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 			}
 
 			return <ToolHeaderWrapper {...componentParams} />
+		},
+	},
+	'archive_subagent': {
+		resultWrapper: ({ toolMessage }) => {
+			const accessor = useAccessor()
+			const { desc1, desc1Info } = toolNameToDesc(toolMessage.name, toolMessage.params, accessor)
+			const title = getTitle(toolMessage)
+			const isError = toolMessage.type === 'tool_error'
+			const isRejected = toolMessage.type === 'rejected'
+			return <ToolHeaderWrapper title={title} desc1={desc1} desc1Info={desc1Info} isError={isError} icon={null} isRejected={isRejected} />
 		},
 	},
 	'cancel_subagent': {
