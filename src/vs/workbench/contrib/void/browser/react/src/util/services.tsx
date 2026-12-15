@@ -68,6 +68,10 @@ import { registerChatDevTools } from '../../../chatThreadDevTools.js'
 
 let chatThreadsState: ThreadsState
 const chatThreadsStateListeners: Set<(s: ThreadsState) => void> = new Set()
+// Per-thread changes. The window-wide event above is only for changes a listed or visible
+// thread can see (the current thread, a listed thread, pins, workspace, a wholesale
+// reload); a background child's write ends up here so only its own readers update.
+const threadChangeListeners: Set<(threadId: string) => void> = new Set()
 
 let chatThreadsStreamState: ThreadStreamState
 const chatThreadsStreamStateListeners: Set<(threadId: string) => void> = new Set()
@@ -137,6 +141,12 @@ export const _registerServices = (accessor: ServicesAccessor) => {
 		chatThreadsStateService.onDidChangeCurrentThread(() => {
 			chatThreadsState = chatThreadsStateService.state
 			chatThreadsStateListeners.forEach(l => l(chatThreadsState))
+		})
+	)
+	disposables.push(
+		chatThreadsStateService.onDidChangeThread(({ threadId }) => {
+			chatThreadsState = chatThreadsStateService.state
+			threadChangeListeners.forEach(l => l(threadId))
 		})
 	)
 
@@ -363,15 +373,22 @@ export const useChatThread = (threadId: string) => {
 	const [thread, setThread] = useState<ThreadType | undefined>(chatThreadsState.allThreads[threadId])
 	useEffect(() => {
 		setThread(chatThreadsState.allThreads[threadId])
-		const listener = (newState: ThreadsState) => {
-			setThread(prev => {
-				const next = newState.allThreads[threadId]
-				if (prev === next) return prev
-				return next
-			})
+		const update = (next: ThreadType | undefined) => {
+			setThread(prev => prev === next ? prev : next)
+		}
+		// Window-visible changes (the current thread, a listed thread, a wholesale reload)
+		// and this thread's own writes both reach this hook. A background child's write
+		// reaches only the per-thread listener.
+		const listener = (newState: ThreadsState) => update(newState.allThreads[threadId])
+		const threadListener = (changedThreadId: string) => {
+			if (changedThreadId === threadId) update(chatThreadsState.allThreads[threadId])
 		}
 		chatThreadsStateListeners.add(listener)
-		return () => { chatThreadsStateListeners.delete(listener) }
+		threadChangeListeners.add(threadListener)
+		return () => {
+			chatThreadsStateListeners.delete(listener)
+			threadChangeListeners.delete(threadListener)
+		}
 	}, [threadId])
 	return thread
 }
@@ -385,16 +402,18 @@ export const useChatThread = (threadId: string) => {
  * where the running row and the child are separate objects again.
  *
  * Identity-stable like `useChatThread`: the listener only updates when *this child*
- * changes, so a token from another thread does not re-render the row.
+ * changes, so a token from another thread does not re-render the row. A background
+ * child's writes arrive on the per-thread event, not the window-wide one, so the row
+ * keeps updating without every other subscriber of the global state doing so.
  */
 export const useChildThreadByAlias = (parentThreadId: string | undefined, alias: string | undefined) => {
-	// onDidChangeCurrentThread fires on EVERY state change (every message append and
-	// stream tick, for every thread), so this listener runs constantly. The alias→id
-	// mapping is stable, so resolve it once and read the child from the map directly
-	// afterwards — the previous linear scan over allThreads per tick per mounted
-	// delegation row was a major cost in large orchestration threads.
+	// The alias→id mapping is stable, so resolve it once and read the child from the map
+	// directly afterwards. While unresolved, a per-thread event is checked by its one id
+	// (O(1)); only a window-wide event (a wholesale reload, or a listed thread changing)
+	// scans, since it does not name a thread. This replaces the previous linear scan of
+	// allThreads on every global state change per mounted delegation row.
 	const childIdRef = useRef<string | undefined>(undefined)
-	const find = (state: ThreadsState): ThreadType | undefined => {
+	const find = (state: ThreadsState, changedThreadId?: string): ThreadType | undefined => {
 		const cachedId = childIdRef.current
 		if (cachedId !== undefined) {
 			const cached = state.allThreads[cachedId]
@@ -403,6 +422,14 @@ export const useChildThreadByAlias = (parentThreadId: string | undefined, alias:
 			childIdRef.current = undefined
 		}
 		if (!parentThreadId || !alias) return undefined
+		if (changedThreadId !== undefined) {
+			const changed = state.allThreads[changedThreadId]
+			if (changed !== undefined && changed.parentThreadId === parentThreadId && changed.alias === alias) {
+				childIdRef.current = changed.id
+				return changed
+			}
+			return undefined
+		}
 		for (const t of Object.values(state.allThreads)) {
 			if (t !== undefined && t.parentThreadId === parentThreadId && t.alias === alias) {
 				childIdRef.current = t.id
@@ -413,18 +440,58 @@ export const useChildThreadByAlias = (parentThreadId: string | undefined, alias:
 	}
 	const [thread, setThread] = useState<ThreadType | undefined>(() => find(chatThreadsState))
 	useEffect(() => {
+		childIdRef.current = undefined
 		setThread(find(chatThreadsState))
-		const listener = (newState: ThreadsState) => {
+		const update = (changedThreadId?: string) => {
 			setThread(prev => {
-				const next = find(newState)
+				const next = find(chatThreadsState, changedThreadId)
 				if (prev === next) return prev
 				return next
 			})
 		}
+		const listener = (newState: ThreadsState) => update()
+		const threadListener = (changedThreadId: string) => update(changedThreadId)
 		chatThreadsStateListeners.add(listener)
-		return () => { chatThreadsStateListeners.delete(listener) }
+		threadChangeListeners.add(threadListener)
+		return () => {
+			chatThreadsStateListeners.delete(listener)
+			threadChangeListeners.delete(threadListener)
+		}
 	}, [parentThreadId, alias])
 	return thread
+}
+
+/**
+ * Re-renders the caller when one of `parentThreadId`'s children changes its state or its
+ * running status.
+ *
+ * Child state writes do not fire the window-wide event (they are visible only through the
+ * parent's row and chip), so the running chip subscribes here and reads
+ * `listChildThreads` in render. Stream transitions are included because the running set
+ * is derived from `streamState`; the chip must clear when a child's run ends.
+ */
+export const useChildThreadActivity = (parentThreadId: string | undefined) => {
+	const [version, setVersion] = useState(0)
+	useEffect(() => {
+		if (!parentThreadId) return
+		const bump = () => setVersion(v => v + 1)
+		const threadListener = (changedThreadId: string) => {
+			const thread = chatThreadsState.allThreads[changedThreadId]
+			// A removed thread has no parent left to check; removals are rare, so bump
+			// rather than risk leaving a stale chip.
+			if (thread === undefined || thread.parentThreadId === parentThreadId) bump()
+		}
+		const streamListener = (streamThreadId: string) => {
+			if (chatThreadsState.allThreads[streamThreadId]?.parentThreadId === parentThreadId) bump()
+		}
+		threadChangeListeners.add(threadListener)
+		chatThreadsStreamStateListeners.add(streamListener)
+		return () => {
+			threadChangeListeners.delete(threadListener)
+			chatThreadsStreamStateListeners.delete(streamListener)
+		}
+	}, [parentThreadId])
+	return version
 }
 
 export const useCurrentWorkspaceUri = () => {

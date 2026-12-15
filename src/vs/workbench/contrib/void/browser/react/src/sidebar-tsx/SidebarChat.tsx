@@ -8,7 +8,7 @@ import { flushSync } from 'react-dom';
 
 
 
-import { useAccessor, useChatThreadsState, useChatThread, useCurrentWorkspaceUri, useChatThreadsStreamState, useStreamRunningState, useSettingsState, useActiveURI, useCommandBarState, useChatThreadLatestUsage, useChatThreadCumulativeUsage, useChatThreadCompaction, useAnyThreadRunning, useSemanticIndexState, useQueuedMessages } from '../util/services.js';
+import { useAccessor, useChatThreadsState, useChatThread, useChildThreadActivity, useCurrentWorkspaceUri, useChatThreadsStreamState, useStreamRunningState, useSettingsState, useActiveURI, useCommandBarState, useChatThreadLatestUsage, useChatThreadCumulativeUsage, useChatThreadCompaction, useAnyThreadRunning, useSemanticIndexState, useQueuedMessages } from '../util/services.js';
 
 import { ChatMarkdownRender, ChatMessageLocation } from '../markdown/ChatMarkdownRender.js';
 import { URI } from '../../../../../../../base/common/uri.js';
@@ -324,10 +324,10 @@ const RunningSubagentsChip = () => {
 	const chatThreadsService = accessor.get('IChatThreadService')
 	const chatThreadsState = useChatThreadsState()
 	const threadId = chatThreadsState.currentThreadId
-	// Re-render on stream transitions: `running` is derived from the stream state, not
-	// written on the thread, so nothing else in this component would notice a child
-	// starting or finishing.
-	useChatThreadsStreamState(threadId ?? '')
+	// A child's write is no longer a window-wide state change, so the chip re-renders on
+	// its children's state and stream transitions directly: `running` is derived from
+	// the stream state, not written on the thread.
+	useChildThreadActivity(threadId ?? '')
 
 	const running = threadId ? chatThreadsService.listChildThreads(threadId).filter(child => child.running) : []
 	if (running.length === 0) return null
