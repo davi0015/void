@@ -4240,8 +4240,6 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 */
 	private _noteWakeEvent(parentThreadId: string | undefined): void {
 		if (!parentThreadId) return
-		const rules = this._wakeRulesOfThreadId.get(parentThreadId)
-		if (!rules || rules.length === 0) return
 		if (this._pendingWakeFlushOfThreadId.has(parentThreadId)) return
 		this._pendingWakeFlushOfThreadId.set(parentThreadId, setTimeout(() => {
 			this._pendingWakeFlushOfThreadId.delete(parentThreadId)
@@ -4250,8 +4248,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	private _flushWakes(parentThreadId: string): void {
-		const rules = this._wakeRulesOfThreadId.get(parentThreadId)
-		if (!rules || rules.length === 0) return
+		const rules = this._wakeRulesOfThreadId.get(parentThreadId) ?? []
 		const now = Date.now()
 		const entries: WakeMessageEntry[] = []
 		for (const rule of [...rules]) {
@@ -4260,6 +4257,21 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			if (!fired.fired) continue
 			this._removeWakeRule(parentThreadId, rule.wakeId)
 			entries.push({ wakeId: rule.wakeId, mode: rule.mode, attach: rule.attach, deadline: fired.deadline, children: view.watching })
+		}
+		// Whatever the rules did, a report the manager has not seen must not sit. If every
+		// child this thread started has settled and any of them is still uncollected, this
+		// turn carries them — part of the same turn when a rule fired, never a second one.
+		// That is what makes a spawn-and-stop fan-out finish without the user poking it.
+		const uncollected = this._childrenOf(parentThreadId)
+			.filter(child => !this._collectedChildIds.has(child.id))
+			.map(child => ({
+				alias: child.alias ?? '',
+				childThreadId: child.id,
+				status: this._statusOfChild(child),
+				summary: this._collectedOf(child.id).summary,
+			}))
+		if (uncollected.length > 0 && uncollected.every(child => child.status !== 'running')) {
+			entries.push({ wakeId: 'auto', mode: 'all', attach: 'reports', deadline: false, children: uncollected })
 		}
 		if (entries.length === 0) return
 		// The rules that fired are gone, so the thread is no longer on standby whether or not
@@ -4292,7 +4304,23 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	private _deliverWake(threadId: string, text: string): void {
 		const running = this.streamState[threadId]?.isRunning
 		if (running !== undefined && running !== 'idle') {
-			this.queueUserMessage(threadId, { userMessage: text, chatSelections: [], pendingImageBytes: new Map() })
+			// A report is the answer to the turn already waiting, so it rides the FIRST queued
+			// message: that is the next turn, and replacing it in place keeps the rest of the
+			// queue in order. Queued separately it would be spent on a later turn and read as
+			// a reply to the user rather than an answer to what they already asked.
+			const queue = this._queuedMessagesOfThreadId.get(threadId) ?? []
+			const first = queue[0]
+			if (first && !first.userMessage.includes('<wake')) {
+				queue[0] = { ...first, userMessage: `${first.userMessage}\n\n${text}` }
+				this._onDidChangeQueuedMessage.fire({ threadId })
+			} else if (first) {
+				// The head already carries a report from an earlier batch: extend that block so
+				// one turn still carries one report, and the queue order is untouched.
+				queue[0] = { ...first, userMessage: `${first.userMessage}\n\n${text.replace(/^<wake[^>]*>\n?/, '')}` }
+				this._onDidChangeQueuedMessage.fire({ threadId })
+			} else {
+				this.queueUserMessage(threadId, { userMessage: text, chatSelections: [], pendingImageBytes: new Map() })
+			}
 			return
 		}
 		this.addUserMessageAndStreamResponse({ userMessage: text, threadId }).catch(error => {
