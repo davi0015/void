@@ -42,6 +42,7 @@ import { URI } from '../../../../base/common/uri.js'
 import { IChatThreadService, QueuedMessage } from './chatThreadService.js'
 import { isChildThread } from '../common/childThreadLinkage.js'
 import { ToolMessage } from '../common/chatThreadServiceTypes.js'
+import { integrationMessagesChanged } from '../common/integrationScan.js'
 import { BuiltinToolCallParams, BuiltinToolName, BuiltinToolResultType, ToolName } from '../common/toolsServiceTypes.js'
 import { LLMUsage } from '../common/sendLLMMessageTypes.js'
 import {
@@ -188,6 +189,10 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	// surface with its entire history of tool errors, and re-flood on every app
 	// restart.
 	private readonly _scanStartIdxOfThreadId = new Map<string, number>()
+	// The messages array last scanned for external-chat events. Stream ticks change only
+	// streamState; every message write replaces this array (including an in-place tool
+	// transition), so the reference is the exact O(1) "there is something to scan" test.
+	private readonly _lastScannedMessagesOfThreadId = new Map<string, readonly unknown[]>()
 
 	// per-tool redaction summarizers, built in the constructor where the
 	// relative-uri helper is in scope
@@ -501,12 +506,20 @@ class IntegrationService extends Disposable implements IIntegrationService {
 			// historical turn, and the next turn would replay it.
 			const floored = isRunning !== undefined && this._ensureScanFloor(threadId)
 			if (floored) {
-				// editor-originated user messages echo into the conversation
-				this._scanUserMessages(threadId, conversationKey)
+				// A stream tick changes no messages. Scanning only when the messages array
+				// reference changed keeps the per-token ticks cheap on long bound threads,
+				// while still catching every in-place message edit. The scans stay anchored
+				// at the bind floor; the phase and approval maps dedupe.
+				const messages = this._chatThreadService.getThreadWithMessages(threadId)?.messages
+				if (messages !== undefined && integrationMessagesChanged(this._lastScannedMessagesOfThreadId.get(threadId), messages)) {
+					this._lastScannedMessagesOfThreadId.set(threadId, messages)
 
-				// tool transitions from the thread's messages — skipped mid-stream
-				// ticks already see these, the phase map dedupes
-				this._scanToolMessages(threadId, conversationKey)
+					// editor-originated user messages echo into the conversation
+					this._scanUserMessages(threadId, conversationKey)
+
+					// tool transitions from the thread's messages — the phase map dedupes
+					this._scanToolMessages(threadId, conversationKey)
+				}
 			}
 
 			// assistant text so far — coalesced
