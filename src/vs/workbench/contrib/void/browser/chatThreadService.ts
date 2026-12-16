@@ -5779,8 +5779,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 *
 	 * The sidebar has a yellow dot for the same state, but a dot only helps someone
 	 * already looking at the tab strip. This is the desktop-notification counterpart:
-	 * same settings and chime as a completion, titled for what actually happened rather
-	 * than claiming the work finished.
+	 * same settings and chime as a completion, and carries the assistant's last message
+	 * like a completion notification, titled for what actually happened rather than
+	 * claiming the work finished.
 	 */
 	private _notifyStandby(threadId: string): void {
 		if (!this._isOnStandby(threadId)) return
@@ -5790,9 +5791,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const watching = [...new Set(rules.flatMap(rule => rule.watching))]
 		const names = watching.map(id => this.state.allThreads[id]?.alias || id)
 		const ruleWord = rules.length === 1 ? 'rule' : 'rules'
-		const body = names.length > 0
+		const waiting = names.length > 0
 			? `Waiting for ${names.join(', ')} to settle — the wake ${ruleWord} will resume this chat automatically.`
 			: `Waiting for its wake rule — the chat will resume automatically when the wake ${ruleWord} fires.`
+		// Like the completion notification, carry the assistant's last message in the
+		// body; the waiting line follows it so the reason for standing by is not lost.
+		const answer = this._getLastAssistantText(threadId)
+		const body = answer ? `${answer}\n\n${waiting}` : waiting
 		const thread = this.state.allThreads[threadId]
 		const isMultiTurn = !!thread && thread.messages.filter(m => m.role === 'user').length > 1
 		const question = isMultiTurn ? this._getLastUserQuestion(threadId) : undefined

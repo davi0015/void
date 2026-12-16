@@ -44,7 +44,7 @@ describe('standby notification', () => {
 				const real = svc._nativeHostService
 				svc._nativeHostService = {
 					windowId: real?.windowId,
-					showNotification: (n) => { globalThis.__voidNotificationLog.push({ id: n.id, title: n.title }) },
+					showNotification: (n) => { globalThis.__voidNotificationLog.push({ id: n.id, title: n.title, body: n.body }) },
 					dismissNotification: () => { },
 					onNotificationAction: () => ({ dispose() { } }),
 				}
@@ -71,6 +71,8 @@ describe('standby notification', () => {
 			t.diagnostic(`notifications: ${JSON.stringify(log)}`)
 			assert.ok(standby, 'the turn ended on standby without a desktop notification')
 			assert.equal(standby.title, 'Void is on standby', 'the standby notification did not say it was waiting')
+			assert.match(standby.body, /STANDBY-TURN-REPLY/, 'the standby notification did not carry the assistant message like the completion notification')
+			assert.match(standby.body, /standby-kid/, 'the standby notification dropped the child it is waiting on')
 			assert.equal(log.filter(n => n.id === `standby:${fixture.parentId}`).length, 1, 'the standby notification was shown more than once for one turn')
 			const done = log.find(n => n.id === `done:${fixture.parentId}`)
 			assert.equal(done, undefined, 'a standby turn also claimed the chat had finished')
@@ -139,7 +141,7 @@ describe('standby notification', () => {
 				const real = svc._nativeHostService
 				svc._nativeHostService = {
 					windowId: real?.windowId,
-					showNotification: (n) => { globalThis.__voidNotificationLog.push({ id: n.id, title: n.title }) },
+					showNotification: (n) => { globalThis.__voidNotificationLog.push({ id: n.id, title: n.title, body: n.body }) },
 					dismissNotification: () => { },
 					onNotificationAction: () => ({ dispose() { } }),
 				}
@@ -173,6 +175,7 @@ describe('standby notification', () => {
 			const standby = await waitFor(() => s.page.evaluate((pid) => (globalThis.__voidNotificationLog ?? []).find(n => n.id === `standby:${pid}`) ?? null, fixture.parentId), { tries: 100, ms: 100 })
 			t.diagnostic(`after leaving: ${JSON.stringify(await s.page.evaluate(() => globalThis.__voidNotificationLog))}`)
 			assert.ok(standby, 'switching away from the standby tab did not notify')
+			assert.match(standby.body, /PARENT-READY/, 'the switch-away notification did not carry the assistant message')
 
 			// Returning and leaving again within the same standby period must not stack a
 			// second notification.
