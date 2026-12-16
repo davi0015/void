@@ -1132,6 +1132,54 @@ describe('subagent delegation', () => {
 		})
 	})
 
+	test('wake rules keep firing past the old per-thread budget', async (t) => {
+		await h.withScenario('subagent/wake-no-budget', async (s) => {
+			const parent = await scenario(s.page)
+			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: ALIAS, task: CHILD_MARKER, toolId: 'call-budget-spawn' })
+			const childId = spawned.handle?.childThreadId
+			assert.ok(childId, `the spawn returned no child handle: ${JSON.stringify(spawned)}`)
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'done', childId)), 'fixture: the child never settled')
+
+			// Collect it so the automatic settled-child report does not add an entry to
+			// each flush; the only entries delivered below are the rules this loop arms.
+			const collected = await s.page.evaluate(async ({ pid, id }) => {
+				const svc = globalThis.__voidChatThreadService
+				const results = await svc.collectSubagents({ parentThreadId: pid, children: [id], timeoutSeconds: 1 }).promise
+				return results[0]?.status ?? null
+			}, { pid: parent.id, id: childId })
+			assert.equal(collected, 'done', 'fixture: the settled child did not collect as done')
+
+			// Every rule watches a child that already settled, so each flush fires it. Patch
+			// delivery so the budget is observed without starting 21 model turns: the old cap
+			// stopped calling `_deliverWake` once 20 wake turns had been spent.
+			const out = await s.page.evaluate(({ pid, childId }) => {
+				const svc = globalThis.__voidChatThreadService
+				const delivered = []
+				const original = svc._deliverWake
+				svc._deliverWake = (_threadId, entries) => {
+					for (const entry of entries) delivered.push(entry.wakeId)
+				}
+				try {
+					for (let i = 1; i <= 21; i++) {
+						svc.addWakeRule({ parentThreadId: pid, watching: [childId], mode: 'all', attach: 'reports', wakeId: `budget-${i}`, bySeconds: null })
+						svc._flushWakes(pid)
+					}
+				} finally {
+					svc._deliverWake = original
+				}
+				return {
+					delivered,
+					armed: svc.listWakeRules(pid).map(rule => rule.wakeId),
+					volatile: svc._wakesVolatileOf(pid),
+				}
+			}, { pid: parent.id, childId })
+			t.diagnostic(`wake deliveries past old budget: ${JSON.stringify(out)}`)
+			assert.equal(out.delivered.length, 21, `only ${out.delivered.length} of 21 wake rules were delivered; the wake budget cut the rest`)
+			assert.ok(out.delivered.includes('budget-21'), 'the 21st wake never reached delivery')
+			assert.equal(out.volatile, null, 'the volatile context still reports a wake budget after all rules are spent')
+		})
+	})
+
 	test('cancelling a child stops it and reports cancelled, not rejected', async (t) => {
 		await h.withScenario('subagent/cancel', async (s) => {
 			const parent = await scenario(s.page)
