@@ -527,6 +527,21 @@ describe('subagent delegation', () => {
 			assert.deepEqual(sent.result, { childThreadId: child.id, alias: ALIAS, status: 'running' }, 'send_message did not return the same handle shape as run_subagent')
 			assert.ok(sent.ms < 3000, `send_message blocked for ${sent.ms} ms`)
 
+			// The continued child is mid-run, so both it and the composer show it as running.
+			// Its stored resultStatus is still the previous turn's `done` until this run ends;
+			// a row reading only that value reports the old outcome for the whole new run.
+			assert.ok(await waitFor(() => s.page.evaluate((marker) => (globalThis.__voidPendingLLMRequests ?? []).some(o => JSON.stringify(o).includes(marker)), SECOND_TASK), { tries: 100, ms: 100 }), 'fixture: the continued child never reached its held request')
+			const chip = await waitFor(async () => s.page.evaluate(() => document.querySelector('[data-void-running-subagents]')?.textContent?.trim() ?? null), { tries: 100, ms: 100 })
+			t.diagnostic(`continued running chip: ${JSON.stringify(chip)}`)
+			assert.equal(chip, '1 running', 'control: the composer does not show the continued child as running')
+			const statusesOfRows = () => s.page.evaluate(() => [...document.querySelectorAll('[data-void-subagent-status]')].map(el => el.getAttribute('data-void-subagent-status')))
+			const runningStatuses = await waitFor(async () => {
+				const labels = await statusesOfRows()
+				return labels.includes('running') ? labels : null
+			}, { tries: 100, ms: 100 })
+			t.diagnostic(`continued row statuses: ${JSON.stringify(runningStatuses ?? await statusesOfRows())}`)
+			assert.ok(runningStatuses?.includes('running'), `the continued child's row shows its previous result instead of running: ${JSON.stringify(runningStatuses ?? await statusesOfRows())}`)
+
 			// The held request proves the child really runs while the parent is elsewhere.
 			assert.ok(await waitFor(() => answerRequestFor(s.page, SECOND_TASK)), 'the continued child never reached its held request')
 			assert.ok(await waitFor(async () => {

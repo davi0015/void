@@ -5,7 +5,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { useAccessor, useChatThread, useChildThreadByAlias, useSettingsState } from '../util/services.js';
+import { useAccessor, useChatThread, useChildThreadByAlias, useSettingsState, useStreamRunningState } from '../util/services.js';
 
 import { ChatMarkdownRender, getApplyBoxId } from '../markdown/ChatMarkdownRender.js';
 import { URI } from '../../../../../../../base/common/uri.js';
@@ -1137,13 +1137,31 @@ export type ResultWrapper<T extends ToolName> = (props: WrapperProps<T>) => Reac
  * to keep out of it. One line, then a click.
  */
 /**
- * The child's state as one word, for the row's badge: `resultStatus` is absent until a run
- * has finished, which is exactly "still going" for a row that has a child at all.
+ * The child's state as one word, for the row's badge, from the same `listChildThreads`
+ * read the composer chip and `list_children` use. A continued child still stores the
+ * previous turn's `resultStatus` until the new run ends, so that field alone would
+ * report `done` (or an older error) for the whole of the follow-up.
  */
-const subagentStatusOf = (child: { resultStatus?: string } | undefined): { label: string, tone: 'running' | 'done' | 'warn' } | undefined => {
+const subagentStatusOf = (child: { running: boolean, resultStatus?: string } | undefined): { label: string, tone: 'running' | 'done' | 'warn' } | undefined => {
 	if (!child) return undefined
-	if (!child.resultStatus) return { label: 'running', tone: 'running' }
+	if (child.running) return { label: 'running', tone: 'running' }
+	if (!child.resultStatus) return undefined
 	return { label: child.resultStatus, tone: child.resultStatus === 'done' ? 'done' : 'warn' }
+}
+
+/**
+ * Live status for one delegation row. The row's child hook re-renders on that child's
+ * own writes; this also follows the child's stream phase, because a continued run starts
+ * beside the previous turn's stored result and settles when the run clears the live bit.
+ */
+const useSubagentStatusOf = (parentThreadId: string, childId: string | undefined) => {
+	const accessor = useAccessor()
+	const chatThreadService = accessor.get('IChatThreadService')
+	useStreamRunningState(childId ?? '')
+	const summary = childId
+		? chatThreadService.listChildThreads(parentThreadId).find(child => child.childThreadId === childId)
+		: undefined
+	return subagentStatusOf(summary)
 }
 
 const childActivityOf = (child: { messages?: readonly any[] } | undefined, accessor: any): string | undefined => {
@@ -2158,7 +2176,7 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 			const alias = (toolMessage.params as { alias?: string } | undefined)?.alias
 			const child = useChildThreadByAlias(threadId, alias)
 			const openChild = child ? () => { void chatThreadService.switchToThread(child.id) } : undefined
-			const status = subagentStatusOf(child)
+			const status = useSubagentStatusOf(threadId, child?.id)
 
 			if (toolMessage.type === 'tool_request' || toolMessage.type === 'running_now') {
 				// While it runs, the row answers "is it alive, and on what". The task text is
@@ -2205,7 +2223,7 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 			const byId = useChatThread(params?.childThreadId ?? '')
 			const child = byAlias ?? byId
 			const openChild = child ? () => { void chatThreadService.switchToThread(child.id) } : undefined
-			const status = subagentStatusOf(child)
+			const status = useSubagentStatusOf(threadId, child?.id)
 
 			if (toolMessage.type === 'tool_request' || toolMessage.type === 'running_now') {
 				return <ToolHeaderWrapper
