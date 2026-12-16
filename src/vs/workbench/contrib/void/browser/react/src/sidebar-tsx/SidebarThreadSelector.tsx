@@ -907,6 +907,7 @@ export const SidebarThreadTabs = React.memo(() => {
 					// Rename. Whitespace-only customTitle resets to default.
 					// One order of precedence for every surface that names a thread; see
 					// `threadLabelOf`. A rename wins, then a child's alias, then the first message.
+					const customTitle = t.customTitle?.trim()
 					const label = threadLabelOf(t)
 					const isEditingThis = editingThreadId === id
 
@@ -1071,7 +1072,7 @@ export const SidebarThreadTabs = React.memo(() => {
 							onDoubleClick={(e) => {
 								e.stopPropagation()
 								if (tabIsForeign) return // read-only foreign threads can't be renamed from this window
-								startRename(id, customTitle || firstMsgLabel)
+								startRename(id, label)
 							}}
 							// Right-click → Rename / Reset / Unpin. Uses the VS Code
 							// platform context menu service (already in the React
@@ -1095,7 +1096,7 @@ export const SidebarThreadTabs = React.memo(() => {
 											// no-op anyway, but disable the menu item too so the
 											// affordance matches reality.
 											enabled: !tabIsForeign,
-											run: () => startRename(id, customTitle || firstMsgLabel),
+											run: () => startRename(id, label),
 										},
 										{
 											id: 'void.tab.resetTitle',
