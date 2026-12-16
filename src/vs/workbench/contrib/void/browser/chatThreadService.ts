@@ -4159,6 +4159,14 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	private readonly _runningChildIds = new Set<string>()
 
 	/**
+	 * When each running child's current run began, for the status timer. This is the
+	 * run's age, not the current step's: the step clock is reset at every model/tool
+	 * boundary by _setStreamState, and a status timer that resets on every step is useless
+	 * for telling the user how long the work has actually been going.
+	 */
+	private readonly _childRunStartedAtOfThreadId = new Map<string, number>()
+
+	/**
 	 * Children whose settled report a collect has already returned.
 	 *
 	 * Only feeds the volatile line (`(report collected)`), so a manager that has read a
@@ -4601,6 +4609,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// working" and sends a manager back to collect for something that will never
 			// arrive.
 			const status = this._statusOfChild(child)
+			const runStartedAt = this._childRunStartedAtOfThreadId.get(child.id)
 			return {
 				archived: child.archivedAt !== undefined,
 				childThreadId: child.id,
@@ -4613,6 +4622,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				current: childCurrentStepOf(this.streamState[child.id], this._stepStartedAtOfThreadId.get(child.id)),
 				lastRunModel: child.lastRunModel ?? null,
 				lastRunReasoningEffort: child.modelSelectionOptionsOverride?.reasoningEffort ?? null,
+				runElapsedMs: status === 'running' && runStartedAt !== undefined ? Math.max(0, Date.now() - runStartedAt) : null,
 			}
 		})
 	}
@@ -4681,6 +4691,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Recorded before the first await, so a collect dispatched in the same tick as the
 		// spawn sees `running` rather than a child with no run at all.
 		this._runningChildIds.add(childThreadId)
+		this._childRunStartedAtOfThreadId.set(childThreadId, Date.now())
 		this._sessionChildIds.add(childThreadId)
 		this._collectedChildIds.delete(childThreadId)
 		const runSelection = this._threadModelSelection(childThreadId)
@@ -4692,6 +4703,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// being "in flight" so the child's final state write observes the settled
 			// status. Kept as the safety net for a throw before an outcome was recorded.
 			this._runningChildIds.delete(childThreadId)
+			this._childRunStartedAtOfThreadId.delete(childThreadId)
 		}
 	}
 
@@ -4880,6 +4892,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// parent row) must see the settled status, or it would keep reporting the child
 		// as running until some later, unrelated event happened to re-render it.
 		this._runningChildIds.delete(childThreadId)
+		this._childRunStartedAtOfThreadId.delete(childThreadId)
 
 		// What the child said it wanted to convey, or its whole final message when it did not
 		// use the format. `reportedSummaryOf` is the contract: a `<report>` block is passed on
@@ -7022,6 +7035,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Clean up stream state and throttle scheduler to prevent memory leaks
 		delete this.streamState[threadId]
 		this._stepStartedAtOfThreadId.delete(threadId)
+		this._childRunStartedAtOfThreadId.delete(threadId)
 		this._pendingWakesOfThreadId.delete(threadId)
 		this._startingNextTurnOfThreadId.delete(threadId)
 		this._standbyNotifiedThreadIds.delete(threadId)

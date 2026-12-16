@@ -8,6 +8,7 @@ import {
 	ALIAS_MAX_CHARS,
 	childCurrentStepOf,
 	childThreadSeedOf,
+	formatRunElapsedOf,
 	ChildThreadCreation,
 	DelegatingThreadLike,
 	delegationDepthOf,
@@ -245,5 +246,22 @@ suite('ChildCurrentStep', () => {
 		assert.ok(step.detail.length <= 121, `detail was not clipped (${step.detail.length} chars)`)
 		assert.ok(step.detail.endsWith('…'), 'a clipped detail says so')
 		assert.strictEqual(step.elapsedMs, 0, 'no recorded start means the step began now')
+	})
+})
+
+suite('RunElapsedFormatting', () => {
+
+	// The number under the running child must be the run's age, not the current step's.
+	// The bug this pins: the step clock resets on every tool/model boundary, so a long
+	// task read "1s, 2s, 1s..." forever. The timer must keep climbing through minutes.
+	test('the timer climbs from seconds through minutes and hours', () => {
+		assert.strictEqual(formatRunElapsedOf(0), '0s')
+		assert.strictEqual(formatRunElapsedOf(12_000), '12s')
+		assert.strictEqual(formatRunElapsedOf(59_900), '59s')
+		assert.strictEqual(formatRunElapsedOf(60_000), '1m 0s')
+		assert.strictEqual(formatRunElapsedOf(125_000), '2m 5s')
+		assert.strictEqual(formatRunElapsedOf(3_600_000), '1h 0m')
+		assert.strictEqual(formatRunElapsedOf(3_930_000), '1h 5m')
+		assert.strictEqual(formatRunElapsedOf(-1000), '0s')
 	})
 })

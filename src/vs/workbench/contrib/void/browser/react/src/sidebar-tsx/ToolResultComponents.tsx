@@ -16,6 +16,7 @@ import { ChatMessage, ToolMessage } from '../../../../common/chatThreadServiceTy
 import type { CollectedSubagent } from '../../../../common/toolsServiceTypes.js'
 import { approvalIsWorkspaceScoped, approvalTypeOfBuiltinToolName, BuiltinToolCallParams, BuiltinToolName, effectiveAutoApproveMode, LintErrorItem, ToolCallParams, ToolName } from '../../../../common/toolsServiceTypes.js';
 import { Edit } from '../../../../common/editCodeServiceTypes.js';
+import { formatRunElapsedOf } from '../../../../common/childThreadLinkage.js';
 
 import type { WakeRuleView } from '../../../../common/wakeRules.js';
 import { builtinToolNames, isABuiltinToolName, MAX_FILE_CHARS_PAGE, DEFAULT_TERMINAL_TIMEOUT_SECONDS, MAX_TERMINAL_TIMEOUT_SECONDS } from '../../../../common/prompt/prompts.js';
@@ -2316,7 +2317,9 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 								    how it ended, in that order — not the raw id, which is for
 								    `send_message`. */}
 								<span className='text-void-fg-4'>
-									{child.running ? 'running' : (child.resultStatus ?? 'not run')}
+									{child.running && child.runElapsedMs !== null
+										? `running · ${formatRunElapsedOf(child.runElapsedMs)}`
+										: child.running ? 'running' : (child.resultStatus ?? 'not run')}
 								</span>
 								{/* What it is doing right now is the row's point while it runs: "running"
 								    alone cannot be acted on. */}
@@ -2327,7 +2330,6 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 											: child.current.phase === 'model' ? 'waiting on the model'
 												: child.current.phase === 'approval' ? 'waiting for permission'
 													: 'parked on a background tool'}
-										{' '}({Math.round(child.current.elapsedMs / 1000)}s)
 									</span>
 								)}
 								<span className='text-void-fg-4 truncate'>{child.task.replace(/\s+/g, ' ').slice(0, 90)}</span>

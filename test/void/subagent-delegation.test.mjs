@@ -1977,6 +1977,54 @@ describe('subagent delegation', () => {
 		})
 	})
 
+	test('the status timer counts the run, not the current step', async (t) => {
+		await h.withScenario('subagent/run-timer', async (s) => {
+			const parent = await scenario(s.page)
+			await s.page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), parent.id)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const childId = await s.page.evaluate((parentId) => globalThis.__voidChatThreadService.startSubagent({
+				parentThreadId: parentId,
+				toolCallId: 'call-timer',
+				alias: 'slow',
+				task: 'TASK-RUN-TIMER',
+			}).childThreadId, parent.id)
+			assert.ok(childId, 'fixture: the child did not start')
+			assert.ok(await waitFor(() => s.page.evaluate(() => (globalThis.__voidPendingLLMRequests ?? []).length > 0), { tries: 200, ms: 100 }), 'the child never reached its held request')
+
+			const readTimer = () => s.page.evaluate((id) => {
+				const item = document.querySelector(`[data-void-subagent-menu-item="${id}"]`)
+				if (!item) return null
+				// The new status carries the run age as a millisecond attribute; the old
+				// one printed only the current step's age, which is the resetting number
+				// this test exists to catch.
+				const explicit = item.querySelector('[data-void-subagent-menu-elapsed]')?.getAttribute('data-void-subagent-menu-elapsed')
+				if (explicit !== null && explicit !== undefined) return Math.floor(Number(explicit) / 1000)
+				const match = (item.textContent ?? '').match(/\((\d+)s\)/)
+				return match ? Number(match[1]) : null
+			}, childId)
+
+			// Age the first step, open the menu, then move the per-step clock to now. A
+			// timer that is the step's age drops to 1s; the run's age must not move.
+			await sleep(2200)
+			await hoverSubagentChip(s.page)
+			const before = await waitFor(readTimer, { tries: 100, ms: 100 })
+			const reset = await s.page.evaluate((id) => {
+				const svc = globalThis.__voidChatThreadService
+				const old = svc._stepStartedAtOfThreadId.get(id) ?? null
+				svc._stepStartedAtOfThreadId.set(id, Date.now())
+				svc._onDidChangeStreamState.fire({ threadId: id })
+				return { old, now: svc._stepStartedAtOfThreadId.get(id) ?? null }
+			}, childId)
+			assert.ok(reset.old !== null && reset.now !== null && reset.now > reset.old, `fixture: the step clock did not move (${JSON.stringify(reset)})`)
+			await sleep(350)
+			const after = await readTimer()
+			t.diagnostic(`run timer: before=${before}s after=${after}s stepClock=${JSON.stringify(reset)}`)
+			assert.ok(before !== null && before >= 2, `the status did not show the run's age: ${before}`)
+			assert.ok(after !== null && after >= before, `the status timer reset when the step clock moved: ${before}s -> ${after}s`)
+		})
+	})
+
 	test('a wake waits separately while its thread runs, then starts a turn directly', async (t) => {
 		await h.withScenario('subagent/wake-pending', async (s) => {
 			const parent = await scenario(s.page)

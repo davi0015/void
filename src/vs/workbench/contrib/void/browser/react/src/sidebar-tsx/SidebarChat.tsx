@@ -24,6 +24,7 @@ import { ChatMode, displayInfoOfProviderName, FeatureName, isFeatureNameDisabled
 import { ICommandService } from '../../../../../../../platform/commands/common/commands.js';
 import { WarningBox } from '../void-settings-tsx/WarningBox.js';
 import { getModelCapabilities, getIsReasoningEnabledState } from '../../../../common/modelCapabilities.js';
+import { formatRunElapsedOf } from '../../../../common/childThreadLinkage.js';
 import { File, Check, Dot, FileIcon, ImageIcon, Pencil, Undo, Undo2, X, Flag, Copy as CopyIcon, Info, CirclePlus, Ellipsis, Folder, ALargeSmall, TypeOutline, Text, RefreshCw, TerminalSquare, Lock, MoveRight, FileWarning, Scissors, AlertTriangle, Brain, Clock, ArrowUp } from 'lucide-react';
 import { ChatMessage, CompactionInfo, StagingSelectionItem, ToolMessage } from '../../../../common/chatThreadServiceTypes.js';
 import { CompactionPlan } from '../../../../common/compactionBoundary.js';
@@ -320,7 +321,9 @@ const ChatModeDropdown = ({ className }: { className: string }) => {
 // where the chat's state is written. One dot and a count keep the idle row small. Hover
 // or click opens the list of all the chat's non-archived children — running and idle —
 // each row showing its model, reasoning level and live step and opening that child on
-// click. A single child still opens on a click of the chip itself.
+// click. A single child still opens on a click of the chip itself. A running row's
+// timer is the run's age, not the current step's: the step clock resets at every
+// model/tool boundary, which is why the old tooltip's number never got large.
 const RunningSubagentsChip = () => {
 	const accessor = useAccessor()
 	const chatThreadsService = accessor.get('IChatThreadService')
@@ -335,6 +338,9 @@ const RunningSubagentsChip = () => {
 	const running = children.filter(child => child.running)
 	const idleCount = children.length - running.length
 	const [isOpen, setIsOpen] = useState(false)
+	// An open menu must tick even when the child is silent (a long model call or tool
+	// emits no state change), so the run age on screen keeps moving.
+	const [, setClockTick] = useState(0)
 	const { refs, floatingStyles, context } = useFloating({
 		open: isOpen,
 		onOpenChange: setIsOpen,
@@ -349,6 +355,12 @@ const RunningSubagentsChip = () => {
 	useEffect(() => {
 		if (running.length === 0) setIsOpen(false)
 	}, [running.length])
+
+	useEffect(() => {
+		if (!isOpen) return
+		const timer = setInterval(() => setClockTick(tick => tick + 1), 1000)
+		return () => clearInterval(timer)
+	}, [isOpen])
 
 	if (running.length === 0) return null
 
@@ -396,7 +408,7 @@ const RunningSubagentsChip = () => {
 						.filter((part): part is string => !!part)
 						.join(' · ')
 					const step = child.running && child.current
-						? `${child.current.tool ?? child.current.detail ?? child.current.phase}${child.current.elapsedMs > 0 ? ` (${Math.max(1, Math.round(child.current.elapsedMs / 1000))}s)` : ''}`
+						? `${child.current.tool ?? child.current.detail ?? child.current.phase}`
 						: ''
 					return <button
 						key={child.childThreadId}
@@ -408,7 +420,12 @@ const RunningSubagentsChip = () => {
 						<span className='flex items-center gap-1.5 min-w-0'>
 							<span className={`size-1.5 rounded-full flex-shrink-0 ${tone}`} />
 							<span className='truncate text-xs text-void-fg-2'>{child.alias ?? 'subagent'}</span>
-							<span className='ml-auto text-[11px] text-void-fg-4 flex-shrink-0'>{status}</span>
+							<span className='ml-auto text-[11px] text-void-fg-4 flex-shrink-0'>
+								{status}
+								{child.running && child.runElapsedMs !== null && (
+									<span data-void-subagent-menu-elapsed={child.runElapsedMs}> · {formatRunElapsedOf(child.runElapsedMs)}</span>
+								)}
+							</span>
 						</span>
 						{route && <span className='pl-3 text-[11px] text-void-fg-4 truncate' title={route}>{route}</span>}
 						{step && <span className='pl-3 text-[11px] text-void-fg-4 truncate'>{step}</span>}
