@@ -46,7 +46,7 @@ import { IUserDataProfileService } from '../../../services/userDataProfile/commo
 import { isThreadImageUri, threadImageDir, threadImageUri } from '../common/threadImagePaths.js';
 import { deepCloneWithUris } from '../common/deepCloneWithUris.js';
 import { ChildThreadSeed, ChildThreadSummary, childCurrentStepOf, childThreadSeedOf, reportedSummaryOf, SubagentOutcome, SubagentStatus, isChildThread, withSubagentPreamble } from '../common/childThreadLinkage.js';
-import { AddWakeRuleRequest, MAX_WAKE_CHILDREN, MAX_WAKE_RULES, nextWakeIdOf, WakeMessageEntry, wakeMessageOf, WakeRule, wakeRuleFired, WakeRuleView, wakesVolatileBlockOf, WAKE_BATCH_MS, WAKE_BUDGET } from '../common/wakeRules.js';
+import { AddWakeRuleRequest, nextWakeIdOf, WakeMessageEntry, wakeMessageOf, WakeRule, wakeRuleFired, WakeRuleView, wakesVolatileBlockOf, WAKE_BATCH_MS } from '../common/wakeRules.js';
 import { IDelegationService, CancelSubagentRequest, CollectSubagentsRequest, ContinueSubagentRequest, RunSubagentRequest, StartedSubagent } from '../common/delegationService.js';
 import { IEnvironmentService } from '../../../../platform/environment/common/environment.js';
 import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
@@ -969,10 +969,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	private readonly _stepStartedAtOfThreadId = new Map<string, number>();
 
 	// Armed wake rules, per thread. In memory on purpose: a rule watches a run, and a run
-	// ends with the window (`_runningChildIds` carries the same reasoning). The budget is per
-	// thread so one fan-out cannot starve another's.
+	// ends with the window (`_runningChildIds` carries the same reasoning).
 	private readonly _wakeRulesOfThreadId = new Map<string, WakeRule[]>()
-	private readonly _wakeBudgetSpentOfThreadId = new Map<string, number>()
 	private readonly _pendingWakeFlushOfThreadId = new Map<string, ReturnType<typeof setTimeout>>()
 	private readonly _wakeDeadlineTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -4244,12 +4242,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const parent = this.state.allThreads[request.parentThreadId]
 		if (!parent) throw new Error('Cannot arm a wake rule: this thread is not loaded.')
 		const rules = this._wakeRulesOfThreadId.get(parent.id) ?? []
-		if (rules.length >= MAX_WAKE_RULES) {
-			throw new Error(`This thread already has ${MAX_WAKE_RULES} wake rules armed (${rules.map(rule => rule.wakeId).join(', ')}). Cancel one with cancel_wake before arming another.`)
-		}
 		const watching = [...new Set(request.watching)]
 		if (watching.length === 0) throw new Error('wake needs at least one child to watch.')
-		if (watching.length > MAX_WAKE_CHILDREN) throw new Error(`wake watches at most ${MAX_WAKE_CHILDREN} children; ${watching.length} were given.`)
 		// Resolved now rather than at fire time: a rule that watches an id the thread cannot
 		// see is a promise the harness cannot keep. Asked twice for the reason collect gives:
 		// `_childOf` prefers the id and does not fall back to the alias, so a handle that is an
@@ -4394,14 +4388,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			entries.push({ wakeId: 'auto', mode: 'all', attach: 'reports', deadline: false, children: uncollected })
 		}
 		if (entries.length === 0) return
-		// The rules that fired are gone, so the thread is no longer on standby whether or not
-		// delivery succeeds below.
+		// The rules that fired are gone, so the thread is no longer on standby.
 		this._onDidChangeWakeRules.fire(parentThreadId)
-
-		const spent = this._wakeBudgetSpentOfThreadId.get(parentThreadId) ?? 0
-		if (spent >= WAKE_BUDGET) return
-
-		this._wakeBudgetSpentOfThreadId.set(parentThreadId, spent + 1)
 		// The bookkeeping a collect would have done, so the volatile line does not tell the
 		// manager to collect reports it has just been handed.
 		if (entries.some(entry => entry.attach === 'reports')) {
@@ -4461,8 +4449,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	private _wakesVolatileOf(threadId: string): string | null {
-		const spent = (this._wakeBudgetSpentOfThreadId.get(threadId) ?? 0) >= WAKE_BUDGET
-		return wakesVolatileBlockOf(this._wakeForVolatileOf(threadId), Date.now(), spent)
+		return wakesVolatileBlockOf(this._wakeForVolatileOf(threadId), Date.now())
 	}
 
 	private _wakeForVolatileOf(threadId: string): WakeRuleView[] {

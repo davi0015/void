@@ -94,7 +94,7 @@ suite('WakeRules', () => {
 	})
 
 	test('the volatile block lists armed rules, and is absent when there is nothing to wait for', () => {
-		assert.strictEqual(wakesVolatileBlockOf([], NOW, false), null, 'a thread with no rules must not carry an empty block')
+		assert.strictEqual(wakesVolatileBlockOf([], NOW), null, 'a thread with no rules must not carry an empty block')
 		const view = {
 			wakeId: 'ac',
 			mode: 'all' as const,
@@ -103,15 +103,12 @@ suite('WakeRules', () => {
 			armedAt: NOW - 120_000,
 			deadlineAt: NOW + 780_000,
 		}
-		const block = wakesVolatileBlockOf([view], NOW, false)
+		const block = wakesVolatileBlockOf([view], NOW)
 		assert.ok(block)
 		assert.match(block, /^<wakes>/)
 		assert.match(block, /ac: fires when all of a, b settle/)
 		assert.match(block, /deadline in 13m/)
 		assert.match(block, /a \(done\)/)
 		assert.ok(wakeRuleLineOf(view, NOW).includes('armed 2m ago'))
-
-		const spent = wakesVolatileBlockOf([], NOW, true)
-		assert.ok(spent && spent.includes('budget'), 'an exhausted budget must be stated, not silent')
 	})
 })

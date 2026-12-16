@@ -23,15 +23,6 @@ export type WakeAttach = 'reports' | 'status_only'
 /** How long settling events are collected before one turn is started. */
 export const WAKE_BATCH_MS = 3_000
 
-/** Wake turns a single thread may receive in one session. */
-export const WAKE_BUDGET = 20
-
-/** Rules a thread may have armed at once. */
-export const MAX_WAKE_RULES = 8
-
-/** Children one rule may watch. */
-export const MAX_WAKE_CHILDREN = 16
-
 /** A rule as the store keeps it. Ids are thread ids, resolved before the rule is armed. */
 export type WakeRule = {
 	wakeId: string
@@ -137,7 +128,6 @@ export const wakeRuleLineOf = (view: WakeRuleView, now: number): string => {
 	return `- ${view.wakeId}: fires when ${modePhrase(view.mode, view.watching)} settle — armed ${humanMs(Math.max(0, now - view.armedAt))} ago${deadline}. ${children}`
 }
 
-/** The `<wakes>` volatile block, or null when the thread has nothing waiting. */
 /** A rule request as a tool passes it in: handles, not yet resolved to thread ids. */
 export type AddWakeRuleRequest = {
 	parentThreadId: string
@@ -156,13 +146,10 @@ export const nextWakeIdOf = (rules: Pick<WakeRule, 'wakeId'>[]): string => {
 	}
 }
 
-export const wakesVolatileBlockOf = (views: WakeRuleView[], now: number, budgetExhausted: boolean): string | null => {
-	if (views.length === 0 && !budgetExhausted) return null
-	const lines: string[] = []
-	if (views.length > 0) {
-		lines.push('Wake rules you have armed on this thread (each fires once, then is spent):')
-		for (const view of views) lines.push(wakeRuleLineOf(view, now))
-	}
-	if (budgetExhausted) lines.push('The wake budget for this session is spent, so no rule will start a turn. Do not arm another; continue with the tools that block.')
+/** The `<wakes>` volatile block, or null when the thread has nothing waiting. */
+export const wakesVolatileBlockOf = (views: WakeRuleView[], now: number): string | null => {
+	if (views.length === 0) return null
+	const lines: string[] = ['Wake rules you have armed on this thread (each fires once, then is spent):']
+	for (const view of views) lines.push(wakeRuleLineOf(view, now))
 	return `<wakes>\n${lines.join('\n')}\n</wakes>`
 }
