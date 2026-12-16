@@ -9,6 +9,7 @@ import type { ChildThreadSummary, SubagentOutcome, SubagentStatus } from './chil
 // string union, so nothing about this file is worse for it.
 import type { ChatMode } from './voidSettingsTypes.js';
 import type { WakeAttach, WakeMode, WakeRuleView } from './wakeRules.js';
+import type { ImageMimeType } from './imageFileTypes.js';
 
 
 
@@ -104,7 +105,7 @@ export type ToolLevel = 1 | 2 | 3
 
 export const levelOfBuiltinToolName: { [T in BuiltinToolName]: ToolLevel } = {
 	// --- 1: cannot change the workspace ---
-	'read_file': 1, 'ls_dir': 1, 'get_dir_tree': 1,
+	'read_file': 1, 'read_image': 1, 'ls_dir': 1, 'get_dir_tree': 1,
 	'search_pathnames_only': 1, 'search_for_files': 1, 'search_in_file': 1,
 	'go_to_definition': 1, 'go_to_usages': 1, 'read_lint_errors': 1,
 	'read_terminal': 1, 'fetch_url': 1, 'semantic_search': 1, 'search_history': 1, 'load_skill': 1,
@@ -247,6 +248,7 @@ export const effectiveAutoApproveMode = (
 // PARAMS OF TOOL CALL
 export type BuiltinToolCallParams = {
 	'read_file': { uri: URI, startLine: number | null, endLine: number | null, pageNumber: number },
+	'read_image': { uri: URI, question: string | null },
 	'ls_dir': { uri: URI, pageNumber: number },
 	'get_dir_tree': { uri: URI },
 	'search_pathnames_only': { query: string, includePattern: string | null, pageNumber: number },
@@ -321,6 +323,7 @@ export type CollectedSubagent = {
 export type BuiltinToolResultType = {
 	'read_file': { outlined: false, fileContents: string, totalFileLen: number, totalNumLines: number, hasNextPage: boolean }
 		| { outlined: true, outlineText: string, totalFileLen: number, totalNumLines: number },
+	'read_image': { description: string, fileName: string, mimeType: ImageMimeType },
 	'ls_dir': { children: ShallowDirectoryItem[] | null, hasNextPage: boolean, hasPrevPage: boolean, itemsRemaining: number },
 	'get_dir_tree': { str: string, },
 	'search_pathnames_only': { uris: URI[], hasNextPage: boolean },

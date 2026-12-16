@@ -14,7 +14,7 @@ import { validatePageNum, validateNumber, safeFence, nextPageStr, getFileOutline
 
 export const readFileToolCore: ToolDefinitionCore<'read_file'> = {
 	name: 'read_file',
-	description: `Use this to read a file's contents when you need to inspect, quote, or reason about code. For small files, returns the full contents. For large files called without \`start_line\`/\`end_line\`, returns a **symbol outline** with line ranges instead of the body — use those line numbers to call \`read_file\` again with \`start_line\`/\`end_line\` to read specific sections. Never use \`run_command\` with \`cat\` to read files — this tool is the correct choice.`,
+	description: `Use this to read a file's contents when you need to inspect, quote, or reason about code. For small files, returns the full contents. For large files called without \`start_line\`/\`end_line\`, returns a **symbol outline** with line ranges instead of the body — use those line numbers to call \`read_file\` again with \`start_line\`/\`end_line\` to read specific sections. Never use \`run_command\` with \`cat\` to read files — this tool is the correct choice. For an image file (PNG, JPEG, WebP or GIF), use \`read_image\` instead.`,
 	params: {
 		uri: { description: `Path to the file. Can be absolute (e.g. \`/Users/you/project/src/foo.ts\`) or relative to the workspace root (e.g. \`src/foo.ts\`, \`README.md\`).` },
 		start_line: { description: 'Optional. Line number to start reading from (1-indexed). When omitted on large files, an outline is returned instead — use the line numbers from the outline to make a targeted read.' },

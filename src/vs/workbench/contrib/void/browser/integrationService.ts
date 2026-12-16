@@ -765,6 +765,7 @@ class IntegrationService extends Disposable implements IIntegrationService {
 			'read_file': (p, r) => r === null
 				? `readFile ${short(p.uri)}`
 				: `readFile ${short(p.uri)} (${r.totalFileLen} chars, ${r.totalNumLines} lines${!r.outlined && r.hasNextPage ? ', paginated' : ''})`,
+			'read_image': (p) => `readImage ${short(p.uri)}`,
 			'ls_dir': (p, r) => `lsDir ${short(p.uri)}${r?.children ? ` (${r.children.length} items)` : ''}`,
 			'get_dir_tree': (p) => `getDirTree ${short(p.uri)}`,
 			'search_pathnames_only': (p, r) => `searchPathnames "${trunc(p.query)}"${r ? ` (${r.uris.length} files)` : ''}`,
