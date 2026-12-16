@@ -2794,8 +2794,15 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 			if (isAtBottomRef.current) {
 				scrollToBottom(scrollContainerRef)
 			} else {
+				// Use the position from before this commit, not the live scrollTop: removing
+				// messages above the viewport can shrink scrollHeight below the current
+				// scrollTop, so the browser clamps it before this effect runs. Adding the
+				// negative height delta to the already-clamped value removes the same height
+				// twice and pushes the reader backward — the jump to ~80% when a lazy trim
+				// fires while scrolling down a long chat. lastObservedScrollTopRef is the last
+				// position the scroll handler recorded, so the height change is applied once.
 				const delta = contentH - prevContentH
-				scrollEl.scrollTop += delta
+				scrollEl.scrollTop = lastObservedScrollTopRef.current + delta
 			}
 		} else {
 			// New message appended at the end — stay at bottom if we were there

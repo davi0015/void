@@ -218,4 +218,72 @@ describe('chat transcript scrolling', () => {
 			)
 		})
 	})
+
+	test('scrolling down across a lazy trim keeps the reading position', async (t) => {
+		await h.withScenario('chat-scroll/trim-jump', async (s) => {
+			const page = s.page
+			// A long conversation (so only a lazy window is mounted) whose last answer is
+			// several viewports tall. The position is chosen close enough to the end that
+			// trimming the mounted messages above shrinks the scroll range below it.
+			await h.seedTestThread(page, 40)
+			await h.sleep(800)
+			await inflateLastMessage(page)
+			await h.sleep(800)
+
+			const read = () => page.evaluate(() => {
+				const content = [...document.querySelectorAll('[data-virtualized-content]')]
+					.find((c) => c.parentElement?.parentElement?.clientHeight > 0)
+				if (!content) return null
+				const scroller = content.parentElement.parentElement
+				const last = content.lastElementChild
+				return {
+					scrollTop: Math.round(scroller.scrollTop),
+					maxScroll: Math.round(scroller.scrollHeight - scroller.clientHeight),
+					contentHeight: Math.round(content.offsetHeight),
+					childCount: content.children.length,
+					lastTop: last ? Math.round(last.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
+				}
+			})
+
+			await page.evaluate(() => {
+				const content = [...document.querySelectorAll('[data-virtualized-content]')]
+					.find((c) => c.parentElement?.parentElement?.clientHeight > 0)
+				const scroller = content.parentElement.parentElement
+				scroller.scrollTop = (scroller.scrollHeight - scroller.clientHeight) * 0.9
+			})
+			await h.sleep(400)
+			const placed = await read()
+			t.diagnostic(`placed ${JSON.stringify(placed)}`)
+			assert.ok(placed && placed.lastTop !== null, 'fixture: the transcript is missing')
+
+			const step = 300
+			await page.evaluate((advance) => {
+				const content = [...document.querySelectorAll('[data-virtualized-content]')]
+					.find((c) => c.parentElement?.parentElement?.clientHeight > 0)
+				const scroller = content.parentElement.parentElement
+				scroller.scrollTop = Math.min(scroller.scrollHeight - scroller.clientHeight, scroller.scrollTop + advance)
+			}, step)
+			await h.sleep(500)
+			const after = await read()
+			t.diagnostic(`after ${JSON.stringify(after)}`)
+
+			// Control: the downward scroll actually reached the lazy trim branch. Without
+			// this the scenario would be asserting on an ordinary scroll that nothing
+			// compensated.
+			assert.ok(
+				after.childCount < placed.childCount && after.contentHeight < placed.contentHeight,
+				`fixture: scrolling down did not trigger a trim (children ${placed.childCount} -> ${after.childCount}, content ${placed.contentHeight} -> ${after.contentHeight})`,
+			)
+
+			// The reading position should advance by the scroll step (the last message moves
+			// up by 300). If the browser clamped scrollTop after the trim and the layout effect
+			// added the negative height delta to the clamped value, the viewport is pushed back
+			// up by the clamp amount, making the page jump to an earlier position.
+			const expected = placed.lastTop - step
+			assert.ok(
+				Math.abs(after.lastTop - expected) < 20,
+				`a lazy trim jumped the viewport: lastTop ${placed.lastTop} -> ${after.lastTop}, expected about ${expected}`,
+			)
+		})
+	})
 })
