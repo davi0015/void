@@ -1180,6 +1180,65 @@ describe('subagent delegation', () => {
 		})
 	})
 
+	test('a thread may arm more than 8 wake rules and watch more than 16 children', async (t) => {
+		await h.withScenario('subagent/wake-no-limits', async (s) => {
+			const parent = await scenario(s.page)
+			const out = await s.page.evaluate(({ pid }) => {
+				const svc = globalThis.__voidChatThreadService
+				const parentThread = svc.state.allThreads[pid]
+				const fake = {}
+				const aliases = []
+				for (let i = 0; i < 17; i++) {
+					const id = `limit-child-${i + 1}`
+					const alias = `limit-child-${i + 1}`
+					aliases.push(alias)
+					fake[id] = {
+						...parentThread,
+						id,
+						alias,
+						parentThreadId: pid,
+						createdAt: new Date(Date.now() + i).toISOString(),
+						messages: [],
+						resultStatus: 'done',
+						resultSummary: '',
+					}
+				}
+				svc._setState({ allThreads: { ...svc.state.allThreads, ...fake } })
+
+				let manyChildren = null
+				let manyChildrenError = null
+				try {
+					manyChildren = svc.addWakeRule({ parentThreadId: pid, watching: aliases, mode: 'all', attach: 'reports', wakeId: 'limit-many-children', bySeconds: null })
+				} catch (e) {
+					manyChildrenError = String(e?.message ?? e)
+				}
+				let nineRules = null
+				let nineRulesError = null
+				try {
+					let n = svc.listWakeRules(pid).length
+					while (n < 9) {
+						n++
+						svc.addWakeRule({ parentThreadId: pid, watching: [aliases[0]], mode: 'all', attach: 'reports', wakeId: `limit-rule-${n}`, bySeconds: null })
+					}
+					nineRules = svc.listWakeRules(pid).length
+				} catch (e) {
+					nineRulesError = String(e?.message ?? e)
+				}
+				return {
+					watched: manyChildren?.watching?.length ?? null,
+					manyChildrenError,
+					nineRules,
+					nineRulesError,
+				}
+			}, { pid: parent.id })
+			t.diagnostic(`wake limits: ${JSON.stringify(out)}`)
+			assert.equal(out.manyChildrenError, null, `a rule watching 17 children was refused: ${out.manyChildrenError}`)
+			assert.equal(out.watched, 17, `the rule watched ${out.watched} children instead of 17`)
+			assert.equal(out.nineRulesError, null, `a 9th wake rule was refused: ${out.nineRulesError}`)
+			assert.equal(out.nineRules, 9, `only ${out.nineRules} wake rules were accepted instead of 9`)
+		})
+	})
+
 	test('cancelling a child stops it and reports cancelled, not rejected', async (t) => {
 		await h.withScenario('subagent/cancel', async (s) => {
 			const parent = await scenario(s.page)

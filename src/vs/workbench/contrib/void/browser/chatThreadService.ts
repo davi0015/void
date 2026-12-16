@@ -46,7 +46,7 @@ import { IUserDataProfileService } from '../../../services/userDataProfile/commo
 import { isThreadImageUri, threadImageDir, threadImageUri } from '../common/threadImagePaths.js';
 import { deepCloneWithUris } from '../common/deepCloneWithUris.js';
 import { ChildThreadSeed, ChildThreadSummary, childCurrentStepOf, childThreadSeedOf, reportedSummaryOf, SubagentOutcome, SubagentStatus, isChildThread, withSubagentPreamble } from '../common/childThreadLinkage.js';
-import { AddWakeRuleRequest, MAX_WAKE_CHILDREN, MAX_WAKE_RULES, nextWakeIdOf, WakeMessageEntry, wakeMessageOf, WakeRule, wakeRuleFired, WakeRuleView, wakesVolatileBlockOf, WAKE_BATCH_MS } from '../common/wakeRules.js';
+import { AddWakeRuleRequest, nextWakeIdOf, WakeMessageEntry, wakeMessageOf, WakeRule, wakeRuleFired, WakeRuleView, wakesVolatileBlockOf, WAKE_BATCH_MS } from '../common/wakeRules.js';
 import { IDelegationService, CancelSubagentRequest, CollectSubagentsRequest, ContinueSubagentRequest, RunSubagentRequest, StartedSubagent } from '../common/delegationService.js';
 import { IEnvironmentService } from '../../../../platform/environment/common/environment.js';
 import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
@@ -4242,12 +4242,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const parent = this.state.allThreads[request.parentThreadId]
 		if (!parent) throw new Error('Cannot arm a wake rule: this thread is not loaded.')
 		const rules = this._wakeRulesOfThreadId.get(parent.id) ?? []
-		if (rules.length >= MAX_WAKE_RULES) {
-			throw new Error(`This thread already has ${MAX_WAKE_RULES} wake rules armed (${rules.map(rule => rule.wakeId).join(', ')}). Cancel one with cancel_wake before arming another.`)
-		}
 		const watching = [...new Set(request.watching)]
 		if (watching.length === 0) throw new Error('wake needs at least one child to watch.')
-		if (watching.length > MAX_WAKE_CHILDREN) throw new Error(`wake watches at most ${MAX_WAKE_CHILDREN} children; ${watching.length} were given.`)
 		// Resolved now rather than at fire time: a rule that watches an id the thread cannot
 		// see is a promise the harness cannot keep. Asked twice for the reason collect gives:
 		// `_childOf` prefers the id and does not fall back to the alias, so a handle that is an

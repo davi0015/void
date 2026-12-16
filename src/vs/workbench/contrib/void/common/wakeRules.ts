@@ -23,12 +23,6 @@ export type WakeAttach = 'reports' | 'status_only'
 /** How long settling events are collected before one turn is started. */
 export const WAKE_BATCH_MS = 3_000
 
-/** Rules a thread may have armed at once. */
-export const MAX_WAKE_RULES = 8
-
-/** Children one rule may watch. */
-export const MAX_WAKE_CHILDREN = 16
-
 /** A rule as the store keeps it. Ids are thread ids, resolved before the rule is armed. */
 export type WakeRule = {
 	wakeId: string
