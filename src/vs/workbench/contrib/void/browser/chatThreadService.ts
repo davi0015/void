@@ -974,6 +974,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	private readonly _pendingWakeFlushOfThreadId = new Map<string, ReturnType<typeof setTimeout>>()
 	private readonly _wakeDeadlineTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
+	// Threads already told the user they are on standby for the current rule set, so
+	// switching tabs repeatedly does not stack the same notification. Cleared when a
+	// run starts or the last rule leaves the thread.
+	private readonly _standbyNotifiedThreadIds = new Set<string>()
+
 	// Fired when a thread's rule set changes (armed, disarmed, expired, or spent). The
 	// sidebar's standby dot reads the store through this; without it a cancelled rule would
 	// leave the indicator up until the next unrelated re-render.
@@ -2578,6 +2583,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// write with its own copy.
 		if (outgoingThreadId !== undefined) {
 			this._rememberDraftModelSelectionForThread(outgoingThreadId)
+			this._notifyStandbyWhenLeaving(outgoingThreadId)
 		}
 
 		// One write can change the object of several threads (or replace the whole map on
@@ -4312,7 +4318,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	private _removeWakeRule(parentThreadId: string, wakeId: string): void {
 		const rules = this._wakeRulesOfThreadId.get(parentThreadId) ?? []
 		const next = rules.filter(rule => rule.wakeId !== wakeId)
-		if (next.length === 0) this._wakeRulesOfThreadId.delete(parentThreadId)
+		if (next.length === 0) {
+			this._wakeRulesOfThreadId.delete(parentThreadId)
+			this._standbyNotifiedThreadIds.delete(parentThreadId)
+			this._nativeHostService.dismissNotification(`standby:${parentThreadId}`)
+		}
 		else this._wakeRulesOfThreadId.set(parentThreadId, next)
 		const key = `${parentThreadId}:${wakeId}`
 		const timer = this._wakeDeadlineTimers.get(key)
@@ -4873,6 +4883,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		callThisToolFirst?: ToolMessage<ToolName> & { type: 'tool_request' }
 	}) {
 
+		// A new turn ends whatever standby period the previous rule set announced, and a
+		// notification saying "waiting" must not outlive the run it was waiting for.
+		this._standbyNotifiedThreadIds.delete(threadId)
+		this._nativeHostService.dismissNotification(`standby:${threadId}`)
 
 		let interruptedWhenIdle = false
 		const idleInterruptor = Promise.resolve(() => { interruptedWhenIdle = true })
@@ -5736,6 +5750,67 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return msg?.role === 'user' ? truncate(msg.displayContent, 80, '...') : ''
 	}
 
+	/**
+	 * Whether a thread is visibly on standby: a wake rule is armed and no run is in
+	 * flight. Mirrors the sidebar's yellow dot so the notification and the tab agree.
+	 */
+	private _isOnStandby(threadId: string): boolean {
+		if (!this.state.allThreads[threadId]) return false
+		const rules = this._wakeRulesOfThreadId.get(threadId)
+		if (!rules || rules.length === 0) return false
+		return this.streamState[threadId]?.isRunning === undefined
+	}
+
+	/**
+	 * Tell the user, once per standby period, that this chat is waiting for a wake rule.
+	 *
+	 * The sidebar has a yellow dot for the same state, but a dot only helps someone
+	 * already looking at the tab strip. This is the desktop-notification counterpart:
+	 * same settings and chime as a completion, and carries the assistant's last message
+	 * like a completion notification, titled for what actually happened rather than
+	 * claiming the work finished.
+	 */
+	private _notifyStandby(threadId: string): void {
+		if (!this._isOnStandby(threadId)) return
+		if (this._standbyNotifiedThreadIds.has(threadId)) return
+		if (!this._shouldNotify('done')) return
+		const rules = this._wakeRulesOfThreadId.get(threadId) ?? []
+		const watching = [...new Set(rules.flatMap(rule => rule.watching))]
+		const names = watching.map(id => this.state.allThreads[id]?.alias || id)
+		const ruleWord = rules.length === 1 ? 'rule' : 'rules'
+		const waiting = names.length > 0
+			? `Waiting for ${names.join(', ')} to settle — the wake ${ruleWord} will resume this chat automatically.`
+			: `Waiting for its wake rule — the chat will resume automatically when the wake ${ruleWord} fires.`
+		// Like the completion notification, carry the assistant's last message in the
+		// body; the waiting line follows it so the reason for standing by is not lost.
+		const answer = this._getLastAssistantText(threadId)
+		const body = answer ? `${answer}\n\n${waiting}` : waiting
+		const thread = this.state.allThreads[threadId]
+		const isMultiTurn = !!thread && thread.messages.filter(m => m.role === 'user').length > 1
+		const question = isMultiTurn ? this._getLastUserQuestion(threadId) : undefined
+		const { notificationSound, notificationSoundVolume, notificationSoundKind } = this._settingsService.state.globalSettings
+
+		this._standbyNotifiedThreadIds.add(threadId)
+		this._nativeHostService.showNotification({
+			id: `standby:${threadId}`,
+			title: 'Void is on standby',
+			threadTitle: this._getThreadTitle(threadId),
+			subtitle: question,
+			body,
+			sound: notificationSound ? (notificationSoundVolume ?? 100) / 100 : undefined,
+			soundKind: notificationSound ? (notificationSoundKind ?? 'pop') : undefined,
+			actions: [],
+			clickActionId: `view:${threadId}`,
+		})
+	}
+
+	/** Switching away from a thread that is already waiting makes it background news. */
+	private _notifyStandbyWhenLeaving(threadId: string): void {
+		if (!threadId || threadId === this.state.currentThreadId) return
+		if (!this.state.allThreads[threadId]) return
+		this._notifyStandby(threadId)
+	}
+
 	private _wrapRunAgentToNotify(p: Promise<void>, threadId: string) {
 
 		// A child thread is not a conversation the user opened, so it has nothing to
@@ -5798,7 +5873,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		}
 
 		p.then(() => {
-			if (shouldNotify() && !isStillWorking()) { showDoneNotification(null) }
+			if (!shouldNotify() || isStillWorking()) return
+			if (this._isOnStandby(threadId)) this._notifyStandby(threadId)
+			else showDoneNotification(null)
 		}).catch((e) => {
 			if (shouldNotify()) { showDoneNotification(getErrorMessage(e)) }
 			throw e
@@ -6902,6 +6979,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._stepStartedAtOfThreadId.delete(threadId)
 		this._pendingWakesOfThreadId.delete(threadId)
 		this._startingNextTurnOfThreadId.delete(threadId)
+		this._standbyNotifiedThreadIds.delete(threadId)
 		this._sessionChildIds.delete(threadId)
 		this._collectedChildIds.delete(threadId)
 		const throttleEntry = this._streamTextThrottle.get(threadId)
