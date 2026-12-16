@@ -872,6 +872,12 @@ export interface IChatThreadService {
 	/** Hide a settled child from `list_children`; refuses a running one. */
 	archiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archivedAt: number }
 
+	/** Bring an archived child back to the visible listing; anything else is a no-op. */
+	unarchiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archived: false }
+
+	/** Permanently remove a settled child and its thread. Refuses a running or parked one. */
+	deleteSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, deleted: true }
+
 	/** Arm a wake rule; it starts a turn by itself when the watched children settle. */
 	addWakeRule(request: AddWakeRuleRequest): WakeRuleView
 
@@ -4228,6 +4234,44 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return { childThreadId: child.id, archivedAt }
 	}
 
+	unarchiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archived: false } {
+		const child = this._childOf(request.parentThreadId, request)
+		if (child.archivedAt === undefined) return { childThreadId: child.id, archived: false }
+		const updated: ThreadType = { ...child }
+		delete updated.archivedAt
+		this._storeThread(child.id, updated)
+		this._setState({ allThreads: { ...this.state.allThreads, [child.id]: updated } })
+		return { childThreadId: child.id, archived: false }
+	}
+
+	deleteSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, deleted: true } {
+		const child = this._childOf(request.parentThreadId, request)
+		const who = child.alias ?? child.id
+		// A child still working, or parked on an approval, must be settled before it can be
+		// deleted: a stream that outlives its thread is exactly the leak this refuses.
+		if (this._statusOfChild(child) === 'running' || this.streamState[child.id]?.isRunning !== undefined) {
+			throw new Error(`"${who}" is still running or waiting for approval, so it cannot be deleted. Cancel it with cancel_subagent first, then delete it.`)
+		}
+		// A deleted child can neither satisfy a wake rule nor appear in a report batch
+		// already waiting to be delivered.
+		this._expireWakesForChild(request.parentThreadId, child.id)
+		const pending = this._pendingWakesOfThreadId.get(request.parentThreadId)
+		if (pending) {
+			const kept = pending
+				.map(entry => ({ ...entry, children: entry.children.filter(c => c.childThreadId !== child.id) }))
+				.filter(entry => entry.children.length > 0)
+			if (kept.length === 0) this._pendingWakesOfThreadId.delete(request.parentThreadId)
+			else this._pendingWakesOfThreadId.set(request.parentThreadId, kept)
+		}
+		this._collectedChildIds.delete(child.id)
+		this._sessionChildIds.delete(child.id)
+		this._cancelledChildIds.delete(child.id)
+		this._runningChildIds.delete(child.id)
+		if (this.state.currentThreadId === child.id) void this.switchToThread(request.parentThreadId)
+		this.deleteThread(child.id)
+		return { childThreadId: child.id, deleted: true }
+	}
+
 	cancelSubagent(request: CancelSubagentRequest): { childThreadId: string, status: SubagentStatus } {
 		const child = this._childOf(request.parentThreadId, request)
 		const running = this.streamState[child.id]?.isRunning !== undefined
@@ -4568,6 +4612,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// fact, two readers, and neither has to poll to get it.
 				current: childCurrentStepOf(this.streamState[child.id], this._stepStartedAtOfThreadId.get(child.id)),
 				lastRunModel: child.lastRunModel ?? null,
+				lastRunReasoningEffort: child.modelSelectionOptionsOverride?.reasoningEffort ?? null,
 			}
 		})
 	}
@@ -8040,6 +8085,14 @@ class DelegationService implements IDelegationService {
 
 	archiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archivedAt: number } {
 		return this._chatThreadService.archiveSubagent(request)
+	}
+
+	unarchiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archived: false } {
+		return this._chatThreadService.unarchiveSubagent(request)
+	}
+
+	deleteSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, deleted: true } {
+		return this._chatThreadService.deleteSubagent(request)
 	}
 
 	interruptSubagent(childThreadId: string): void {

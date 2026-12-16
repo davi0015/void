@@ -154,6 +154,8 @@ export type ChildThreadSummary = {
 	current: ChildCurrentStep | null
 	/** The model its last run was sent with, `provider/model`, when that is known. */
 	lastRunModel: string | null
+	/** The reasoning level its last run was explicitly routed with, when one was set. */
+	lastRunReasoningEffort: string | null
 }
 
 /**

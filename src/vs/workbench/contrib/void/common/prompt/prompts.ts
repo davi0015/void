@@ -171,7 +171,7 @@ export const builtinToolNames: BuiltinToolName[] = [
 	'run_command', 'run_persistent_command', 'open_persistent_terminal', 'kill_persistent_terminal', 'read_terminal',
 	'fetch_url', 'semantic_search', 'search_history', 'load_skill',
 	'run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent', 'archive_subagent',
-	'wake', 'list_wakes', 'cancel_wake',
+	'unarchive_subagent', 'delete_subagent', 'wake', 'list_wakes', 'cancel_wake',
 ]
 const toolNamesSet = new Set<string>(builtinToolNames)
 export const isABuiltinToolName = (toolName: string): toolName is BuiltinToolName => {
@@ -469,6 +469,7 @@ You will be given instructions from the user, and may also receive a list of fil
 		details.push(`Partition before you delegate: give each child a disjoint area. Two children editing the same file will overwrite each other, and you cannot merge what they both changed.`)
 		details.push(`A child sends back a report, not a transcript. Ask for findings, and verify anything you would not ship on trust — it acted in your name.`)
 		details.push(`Reuse a child when the next task is the same shape as its last: a reviewer that has already reviewed three files applies the same standard to the fourth and does not re-learn the project. Start a fresh one when you want an independent judgement, or when it already failed and its mistakes would anchor the retry.`)
+		details.push(`Archive children you are finished with; \`unarchive_subagent\` brings one back if it is needed again. \`delete_subagent\` is permanent: it removes the child's thread, transcript and report (the user is asked to approve), and the files it changed stay on disk. Never delete a child whose work may still be wanted.`)
 	}
 
 	if (mode === 'gather') {

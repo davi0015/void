@@ -625,6 +625,16 @@ const toolNameToDesc = (toolName: BuiltinToolName, _toolParams: BuiltinToolCallP
 			const who = toolParams.alias ? '"' + toolParams.alias + '"' : (toolParams.childThreadId ?? '')
 			return { desc1: who }
 		},
+		'unarchive_subagent': () => {
+			const toolParams = _toolParams as BuiltinToolCallParams['unarchive_subagent']
+			const who = toolParams.alias ? '"' + toolParams.alias + '"' : (toolParams.childThreadId ?? '')
+			return { desc1: who }
+		},
+		'delete_subagent': () => {
+			const toolParams = _toolParams as BuiltinToolCallParams['delete_subagent']
+			const who = toolParams.alias ? '"' + toolParams.alias + '"' : (toolParams.childThreadId ?? '')
+			return { desc1: who }
+		},
 		'cancel_subagent': () => {
 			const toolParams = _toolParams as BuiltinToolCallParams['cancel_subagent']
 			const who = toolParams.alias ? `"${toolParams.alias}"` : (toolParams.childThreadId ?? '')
@@ -2145,6 +2155,34 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 			const isError = toolMessage.type === 'tool_error'
 			const isRejected = toolMessage.type === 'rejected'
 			return <ToolHeaderWrapper title={title} desc1={desc1} desc1Info={desc1Info} isError={isError} icon={null} isRejected={isRejected} />
+		},
+	},
+	'unarchive_subagent': {
+		resultWrapper: ({ toolMessage }) => {
+			const accessor = useAccessor()
+			const { desc1, desc1Info } = toolNameToDesc(toolMessage.name, toolMessage.params, accessor)
+			const title = getTitle(toolMessage)
+			const isError = toolMessage.type === 'tool_error'
+			const isRejected = toolMessage.type === 'rejected'
+			return <ToolHeaderWrapper title={title} desc1={desc1} desc1Info={desc1Info} isError={isError} icon={null} isRejected={isRejected} />
+		},
+	},
+	'delete_subagent': {
+		resultWrapper: ({ toolMessage }) => {
+			const accessor = useAccessor()
+			const { desc1, desc1Info } = toolNameToDesc(toolMessage.name, toolMessage.params, accessor)
+			const title = getTitle(toolMessage)
+			const isError = toolMessage.type === 'tool_error'
+			const isRejected = toolMessage.type === 'rejected'
+			const componentParams: ToolHeaderParams = { title, desc1, desc1Info, isError, icon: null, isRejected }
+			if (toolMessage.type === 'tool_request') {
+				// The approval buttons are rendered underneath this row by SidebarChat, so
+				// the warning has to be part of the row the user reads before clicking Allow.
+				componentParams.bottomChildren = <div data-void-delete-subagent-warning className='mt-1 px-2 py-1 text-xs text-void-warning border-l-2 border-void-warning bg-void-bg-3'>
+					Permanently deletes this subagent's thread, transcript and report. Files it changed stay on disk.
+				</div>
+			}
+			return <ToolHeaderWrapper {...componentParams} />
 		},
 	},
 	'cancel_subagent': {

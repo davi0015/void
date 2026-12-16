@@ -167,6 +167,15 @@ export interface IDelegationService {
 	/** Hide a settled child from `list_children`; refuses a running one. */
 	archiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archivedAt: number }
 
+	/** Bring an archived child back to the visible listing; anything else is a no-op. */
+	unarchiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archived: false }
+
+	/**
+	 * Permanently remove a settled child's thread, messages and report. The files it
+	 * changed are left on disk. A running or parked child is refused.
+	 */
+	deleteSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, deleted: true }
+
 	/**
 	 * Arm a wake rule: a turn starts by itself when the watched children settle.
 	 *
