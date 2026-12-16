@@ -24,7 +24,7 @@ import { ChatMode, displayInfoOfProviderName, FeatureName, isFeatureNameDisabled
 import { ICommandService } from '../../../../../../../platform/commands/common/commands.js';
 import { WarningBox } from '../void-settings-tsx/WarningBox.js';
 import { getModelCapabilities, getIsReasoningEnabledState } from '../../../../common/modelCapabilities.js';
-import { formatRunElapsedOf } from '../../../../common/childThreadLinkage.js';
+import { formatRunElapsedOf, subagentLifecycleOf } from '../../../../common/childThreadLinkage.js';
 import { File, Check, Dot, FileIcon, ImageIcon, Pencil, Undo, Undo2, X, Flag, Copy as CopyIcon, Info, CirclePlus, Ellipsis, Folder, ALargeSmall, TypeOutline, Text, RefreshCw, TerminalSquare, Lock, MoveRight, FileWarning, Scissors, AlertTriangle, Brain, Clock, ArrowUp } from 'lucide-react';
 import { ChatMessage, CompactionInfo, StagingSelectionItem, ToolMessage } from '../../../../common/chatThreadServiceTypes.js';
 import { CompactionPlan } from '../../../../common/compactionBoundary.js';
@@ -316,14 +316,17 @@ const ChatModeDropdown = ({ className }: { className: string }) => {
 // picks one behaves exactly as before roles existed. Unlike the model and the rules,
 // the role is read fresh on every request, so switching here changes the prompt on the
 // next message rather than at the next compaction.
-// How many subagents of this chat are running, in the composer row beside the setting
-// chips: "two of my children are working" is a fact about this chat, and that row is
-// where the chat's state is written. One dot and a count keep the idle row small. Hover
-// or click opens the list of all the chat's non-archived children — running and idle —
-// each row showing its model, reasoning level and live step and opening that child on
-// click. A single child still opens on a click of the chip itself. A running row's
-// timer is the run's age, not the current step's: the step clock resets at every
-// model/tool boundary, which is why the old tooltip's number never got large.
+// How subagents of this chat are doing, in the composer row beside the setting chips:
+// "two of my children are working" and "one failed" are facts about this chat, and that
+// row is where the chat's state is written. Running and error are counted separately;
+// a settled child is idle. One dot and the counts keep the idle row small. Hover or
+// click opens the list of all the chat's non-archived children — running, failed, and
+// idle — each row showing its status, model, reasoning level and live step and opening
+// that child on click. A single child still opens on a click of the chip itself. The
+// chip stays while an error is tracked after its siblings finish, so a failure does not
+// disappear when the last run settles. A running row's timer is the run's age, not the
+// current step's: the step clock resets at every model/tool boundary, which is why the
+// old tooltip's number never got large.
 const RunningSubagentsChip = () => {
 	const accessor = useAccessor()
 	const chatThreadsService = accessor.get('IChatThreadService')
@@ -335,8 +338,11 @@ const RunningSubagentsChip = () => {
 	useChildThreadActivity(threadId ?? '')
 
 	const children = threadId ? chatThreadsService.listChildThreads(threadId) : []
-	const running = children.filter(child => child.running)
-	const idleCount = children.length - running.length
+	const withState = children.map(child => ({ child, state: subagentLifecycleOf(child) }))
+	const running = withState.filter(entry => entry.state === 'running').map(entry => entry.child)
+	const errored = withState.filter(entry => entry.state === 'error').map(entry => entry.child)
+	const idleCount = withState.filter(entry => entry.state === 'idle').length
+	const visible = running.length > 0 || errored.length > 0
 	const [isOpen, setIsOpen] = useState(false)
 	// An open menu must tick even when the child is silent (a long model call or tool
 	// emits no state change), so the run age on screen keeps moving.
@@ -349,12 +355,12 @@ const RunningSubagentsChip = () => {
 		middleware: [offset(6), flip({ padding: 8 }), shift({ padding: 8 })],
 		whileElementsMounted: autoUpdate,
 	})
-	const hover = useHover(context, { enabled: running.length > 0, move: false, handleClose: safePolygon() })
+	const hover = useHover(context, { enabled: visible, move: false, handleClose: safePolygon() })
 	const { getReferenceProps, getFloatingProps } = useInteractions([hover])
 
 	useEffect(() => {
-		if (running.length === 0) setIsOpen(false)
-	}, [running.length])
+		if (!visible) setIsOpen(false)
+	}, [visible])
 
 	useEffect(() => {
 		if (!isOpen) return
@@ -362,13 +368,18 @@ const RunningSubagentsChip = () => {
 		return () => clearInterval(timer)
 	}, [isOpen])
 
-	if (running.length === 0) return null
+	if (!visible) return null
 
 	const openChild = (childThreadId: string) => {
 		setIsOpen(false)
 		void chatThreadsService.switchToThread(childThreadId)
 	}
-	const ordered = [...children.filter(child => child.running), ...children.filter(child => !child.running)]
+	const ordered = withState
+		.sort((a, b) => {
+			const rank = { running: 0, error: 1, idle: 2 } as const
+			return rank[a.state] - rank[b.state]
+		})
+		.map(entry => entry.child)
 
 	return <>
 		<button
@@ -386,9 +397,15 @@ const RunningSubagentsChip = () => {
 				'aria-expanded': isOpen,
 			})}
 			data-void-running-subagents={running.length}
+			data-void-error-subagents={errored.length}
 		>
-			<span className='size-1.5 rounded-full bg-blue-500 animate-pulse' />
-			<span className='whitespace-nowrap'>{running.length} running</span>
+			<span className={`size-1.5 rounded-full ${running.length > 0 ? 'bg-blue-500 animate-pulse' : 'bg-red-500'}`} />
+			<span className='whitespace-nowrap'>
+				{[
+					running.length > 0 ? `${running.length} running` : null,
+					errored.length > 0 ? `${errored.length} error` : null,
+				].filter(Boolean).join(' · ')}
+			</span>
 		</button>
 		{isOpen && ordered.length > 0 && (
 			<div
@@ -399,11 +416,15 @@ const RunningSubagentsChip = () => {
 				className='z-[100] w-80 max-h-80 overflow-y-auto rounded border border-void-border-3 bg-void-bg-1 shadow-lg py-1'
 			>
 				<div className='px-2 py-1 text-[11px] text-void-fg-4'>
-					{running.length} running{idleCount > 0 ? ` · ${idleCount} idle` : ''}
+					{running.length} running · {idleCount} idle{errored.length > 0 ? ` · ${errored.length} error` : ''}
 				</div>
 				{ordered.map(child => {
 					const status = child.running ? 'running' : (child.resultStatus ?? 'idle')
-					const tone = child.running ? 'bg-blue-500 animate-pulse' : child.resultStatus === 'done' ? 'bg-green-500' : 'bg-yellow-500'
+					const tone = child.running
+						? 'bg-blue-500 animate-pulse'
+						: child.resultStatus === 'error'
+							? 'bg-red-500'
+							: child.resultStatus === 'done' ? 'bg-green-500' : 'bg-yellow-500'
 					const route = [child.lastRunModel, child.lastRunReasoningEffort ? `reasoning: ${child.lastRunReasoningEffort}` : null]
 						.filter((part): part is string => !!part)
 						.join(' · ')

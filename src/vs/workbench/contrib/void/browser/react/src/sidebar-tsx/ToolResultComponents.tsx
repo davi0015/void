@@ -169,9 +169,9 @@ export const ToolHeaderWrapper = ({
 						{status && (
 	<span
 		data-void-subagent-status={status.label}
-		className={`flex items-center gap-1 text-xs ${status.tone === 'running' ? 'text-void-fg-4' : status.tone === 'done' ? 'text-green-500' : 'text-void-warning'}`}
+		className={`flex items-center gap-1 text-xs ${status.tone === 'running' ? 'text-void-fg-4' : status.tone === 'done' ? 'text-green-500' : status.tone === 'error' ? 'text-red-500' : 'text-void-warning'}`}
 	>
-		<span className={`size-1.5 rounded-full ${status.tone === 'running' ? 'bg-blue-500 animate-pulse' : status.tone === 'done' ? 'bg-green-500' : 'bg-yellow-500'}`} />
+		<span className={`size-1.5 rounded-full ${status.tone === 'running' ? 'bg-blue-500 animate-pulse' : status.tone === 'done' ? 'bg-green-500' : status.tone === 'error' ? 'bg-red-500' : 'bg-yellow-500'}`} />
 		{status.label}
 	</span>
 )}
@@ -1153,11 +1153,11 @@ export type ResultWrapper<T extends ToolName> = (props: WrapperProps<T>) => Reac
  * previous turn's `resultStatus` until the new run ends, so that field alone would
  * report `done` (or an older error) for the whole of the follow-up.
  */
-const subagentStatusOf = (child: { running: boolean, resultStatus?: string } | undefined): { label: string, tone: 'running' | 'done' | 'warn' } | undefined => {
+const subagentStatusOf = (child: { running: boolean, resultStatus?: string } | undefined): { label: string, tone: 'running' | 'done' | 'error' | 'warn' } | undefined => {
 	if (!child) return undefined
 	if (child.running) return { label: 'running', tone: 'running' }
 	if (!child.resultStatus) return undefined
-	return { label: child.resultStatus, tone: child.resultStatus === 'done' ? 'done' : 'warn' }
+	return { label: child.resultStatus, tone: child.resultStatus === 'done' ? 'done' : child.resultStatus === 'error' ? 'error' : 'warn' }
 }
 
 /**

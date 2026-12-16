@@ -18,6 +18,7 @@ import {
 	REPORT_CLOSE,
 	REPORT_OPEN,
 	subagentPreambleOf,
+	subagentLifecycleOf,
 	withSubagentPreamble,
 } from '../childThreadLinkage.js';
 
@@ -246,6 +247,22 @@ suite('ChildCurrentStep', () => {
 		assert.ok(step.detail.length <= 121, `detail was not clipped (${step.detail.length} chars)`)
 		assert.ok(step.detail.endsWith('…'), 'a clipped detail says so')
 		assert.strictEqual(step.elapsedMs, 0, 'no recorded start means the step began now')
+	})
+})
+
+suite('SubagentLifecycleGrouping', () => {
+
+	// The composer tracks three states: running, idle, error. A failed child is not idle
+	// merely because it is not running, and a previous run's error does not mask a child
+	// that is running again.
+	test('a live run outranks a stored outcome; error is separate from idle', () => {
+		assert.strictEqual(subagentLifecycleOf({ running: true, resultStatus: 'error' }), 'running')
+		assert.strictEqual(subagentLifecycleOf({ running: true, resultStatus: 'done' }), 'running')
+		assert.strictEqual(subagentLifecycleOf({ running: false, resultStatus: 'error' }), 'error')
+		for (const resultStatus of ['done', 'blocked', 'budget_exceeded', 'rejected', 'cancelled', 'interrupted'] as const) {
+			assert.strictEqual(subagentLifecycleOf({ running: false, resultStatus }), 'idle', `${resultStatus} must group as idle`)
+		}
+		assert.strictEqual(subagentLifecycleOf({ running: false }), 'idle')
 	})
 })
 

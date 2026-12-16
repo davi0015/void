@@ -164,6 +164,16 @@ export type ChildThreadSummary = {
 }
 
 /**
+ * The three states the composer groups children by: a live run, a failed last run, or
+ * anything that has settled otherwise. Error is carved out of idle so a failure is not
+ * counted away among a fan-out's finished children, and a previous run's error on a child
+ * that is running again must not out-rank the run in flight.
+ */
+export type SubagentLifecycle = 'running' | 'error' | 'idle'
+export const subagentLifecycleOf = (child: Pick<ChildThreadSummary, 'running' | 'resultStatus'>): SubagentLifecycle =>
+	child.running ? 'running' : child.resultStatus === 'error' ? 'error' : 'idle'
+
+/**
  * The non-blocking "what is it doing" a manager needs on a running child.
  *
  * A child used to expose only alive/done, so a manager that could see a child was on the

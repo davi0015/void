@@ -4432,10 +4432,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			this._removeWakeRule(parentThreadId, rule.wakeId)
 			entries.push({ wakeId: rule.wakeId, mode: rule.mode, attach: rule.attach, deadline: fired.deadline, children: view.watching })
 		}
-		// Whatever the rules did, a report the manager has not seen must not sit. If every
-		// child this thread started has settled and any of them is still uncollected, this
-		// turn carries them — part of the same turn when a rule fired, never a second one.
-		// That is what makes a spawn-and-stop fan-out finish without the user poking it.
+		// Whatever the rules did, a report the manager has not seen must not sit. A failed
+		// child reports as soon as it settles, even while its siblings are still running:
+		// holding an error until the whole fan-out finishes turns one failure into a silent
+		// stall, and the manager may need to cancel or reroute work that is still going.
+		// Other outcomes still wait until every child this thread started has settled, so a
+		// spawn-and-stop fan-out is one decision point and no child is reported piecemeal.
 		const uncollected = this._childrenOf(parentThreadId)
 			.filter(child => child.archivedAt === undefined)
 			.filter(child => this._sessionChildIds.has(child.id))
@@ -4446,8 +4448,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				status: this._statusOfChild(child),
 				summary: this._collectedOf(child.id).summary,
 			}))
-		if (uncollected.length > 0 && uncollected.every(child => child.status !== 'running')) {
-			entries.push({ wakeId: 'auto', mode: 'all', attach: 'reports', deadline: false, children: uncollected })
+		const settled = uncollected.filter(child => child.status !== 'running')
+		const hasError = settled.some(child => child.status === 'error')
+		if (settled.length > 0 && (hasError || settled.length === uncollected.length)) {
+			entries.push({ wakeId: 'auto', mode: 'all', attach: 'reports', deadline: false, children: settled })
 		}
 		if (entries.length === 0) return
 		// The rules that fired are gone, so the thread is no longer on standby.
