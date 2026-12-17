@@ -35,6 +35,8 @@ import * as h from './harness.mjs'
 
 before(() => h.preflight())
 
+const isWindows = process.platform === 'win32'
+
 /** Sends one user message and lets the stubbed model answer it. */
 async function send(page, userMessage) {
 	await page.evaluate(async (text) => {
@@ -302,6 +304,106 @@ describe('terminal tooling', () => {
 			assert.ok(out.result.includes('temporary-probe'), 'the command did not run')
 			assert.equal(out.reason.type, 'done', 'a command that finished must not resolve as a timeout')
 			assert.ok(out.ms < 10_000, `completion took ${out.ms} ms, which is the timeout path`)
+		})
+	})
+
+	test('a startup empty completion cannot settle the first persistent command', async (t) => {
+		await h.withScenario('terminal-tools/startup-empty-completion', async (s) => {
+			const out = await s.page.evaluate(async (isWindows) => {
+				const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+				const tts = globalThis.__voidChatThreadService._terminalToolService
+				const id = await tts.createPersistentTerminal({ cwd: null })
+				const terminal = tts.getPersistentTerminal(id)
+
+				// TerminalCapability.CommandDetection is const enum value 2 at runtime.
+				let capability
+				for (let i = 0; i < 250 && !capability; i++) {
+					capability = terminal.capabilities.get(2)
+					if (!capability) await sleep(20)
+				}
+				if (!capability) return { error: 'no CommandDetection capability' }
+
+				const marker = 'startup-race-probe'
+				const command = isWindows
+					? `Start-Sleep -Seconds 2; Write-Output ${marker}`
+					: `sleep 2; echo ${marker}`
+
+				// Capture runCommand's listener and forward genuine completions to it.
+				// Injecting into the real emitter would also notify the terminal's other
+				// subscribers and perturb the fixture.
+				const originalOnFinished = capability.onCommandFinished
+				const callbacks = new Set()
+				capability.onCommandFinished = (listener) => {
+					callbacks.add(listener)
+					return { dispose: () => callbacks.delete(listener) }
+				}
+				const realSubscription = originalOnFinished((cmd) => {
+					for (const listener of [...callbacks]) listener(cmd)
+				})
+
+				try {
+					const { resPromise } = await tts.runCommand(command, { type: 'persistent', persistentTerminalId: id, timeoutSeconds: 10 })
+					let executing = null
+					for (let i = 0; i < 200; i++) {
+						executing = capability.executingCommand ?? null
+						if (executing && executing.includes(marker)) break
+						await sleep(25)
+					}
+					const callbacksBeforeInject = callbacks.size
+					const beforeInject = Date.now()
+					// The empty startup command a new shell reports can finish just after
+					// sendText. This is the completion that made the first real command
+					// look like an empty exit-0 success while it was still running.
+					for (const listener of [...callbacks]) listener({
+						command: '',
+						exitCode: 0,
+						getOutput: () => '',
+						timestamp: Date.now(),
+						duration: 0,
+					})
+					const res = await resPromise
+					return {
+						executing,
+						rich: capability.hasRichCommandDetection,
+						callbacksBeforeInject,
+						elapsedAfterInject: Date.now() - beforeInject,
+						reason: res.resolveReason,
+						out: String(res.result),
+					}
+				} finally {
+					capability.onCommandFinished = originalOnFinished
+					realSubscription.dispose?.()
+					if (tts.persistentTerminalExists(id)) await tts.killPersistentTerminal(id)
+				}
+			}, isWindows)
+			t.diagnostic(`startup completion: ${JSON.stringify(out)}`)
+			assert.ok(!out.error, out.error)
+			assert.ok(out.executing, 'fixture: the real command never started')
+			assert.ok(out.rich, 'fixture: the shell is not using rich command detection')
+			assert.ok(out.callbacksBeforeInject > 0, 'fixture: the running command had no completion listener')
+			assert.equal(out.reason.type, 'done', `the command did not finish: ${JSON.stringify(out.reason)}`)
+			assert.ok(out.out.includes('startup-race-probe'), 'the startup empty completion satisfied the call before the real command finished')
+		})
+	})
+
+	test('concurrent persistent terminal opens receive distinct ids', async (t) => {
+		await h.withScenario('terminal-tools/concurrent-opens', async (s) => {
+			const out = await s.page.evaluate(async () => {
+				const tts = globalThis.__voidChatThreadService._terminalToolService
+				const ids = await Promise.all([
+					tts.createPersistentTerminal({ cwd: null }),
+					tts.createPersistentTerminal({ cwd: null }),
+				])
+				const instanceIds = ids.map(id => tts.getPersistentTerminal(id)?.instanceId ?? null)
+				for (const id of new Set(ids)) {
+					try { await tts.killPersistentTerminal(id) } catch { /* no terminal behind a duplicate id */ }
+				}
+				return { ids, instanceIds }
+			})
+			t.diagnostic(`parallel opens: ${JSON.stringify(out)}`)
+			assert.equal(new Set(out.ids).size, 2, `parallel opens returned duplicate ids: ${JSON.stringify(out.ids)}`)
+			assert.ok(out.instanceIds.every(id => id !== null), `an id returned by a parallel open has no terminal: ${JSON.stringify(out.instanceIds)}`)
+			assert.equal(new Set(out.instanceIds).size, 2, `both ids resolved to the same terminal: ${JSON.stringify(out.instanceIds)}`)
 		})
 	})
 

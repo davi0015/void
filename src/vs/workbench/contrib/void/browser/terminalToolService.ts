@@ -177,6 +177,13 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 	private temporaryTerminalInstanceOfId: Record<string, ITerminalInstance> = {}
 
 	/**
+	 * IDs picked by createPersistentTerminal calls that have not yet inserted their
+	 * instance. A terminal is created asynchronously, so without reserving the id a
+	 * second concurrent open picks the same free id and overwrites the first one.
+	 */
+	private readonly _reservedPersistentTerminalIds = new Set<string>()
+
+	/**
 	 * Marker state per terminal instance, for shells that have no command
 	 * detection. Keyed by instance id so a new terminal does not inherit an
 	 * earlier one's history.
@@ -317,17 +324,13 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 	}
 
 	getValidNewTerminalId(): string {
-		// {1 2 3} # size 3, new=4
-		// {1 3 4} # size 3, new=2
-		// 1 <= newTerminalId <= n + 1
-		const n = Object.keys(this.persistentTerminalInstanceOfId).length;
-		if (n === 0) return '1'
-
-		for (let i = 1; i <= n + 1; i++) {
+		// The lowest id that is neither already open nor reserved by an in-flight open.
+		// The old count-based bound saw the same "free" id in two concurrent calls
+		// while the first terminal was still being created.
+		for (let i = 1; ; i++) {
 			const potentialId = i + '';
-			if (!(potentialId in this.persistentTerminalInstanceOfId)) return potentialId;
+			if (!(potentialId in this.persistentTerminalInstanceOfId) && !this._reservedPersistentTerminalIds.has(potentialId)) return potentialId;
 		}
-		throw new Error('This should never be reached by pigeonhole principle');
 	}
 
 
@@ -376,20 +379,9 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 			}
 		}
 
-		// // when a new terminal is created, there is an initial command that gets run which is empty, wait for it to end before returning
-		// const disposables: IDisposable[] = []
-		// const waitForMount = new Promise<void>(res => {
-		// 	let data = ''
-		// 	const d = terminal.onData(newData => {
-		// 		data += newData
-		// 		if (isCommandComplete(data)) { res() }
-		// 	})
-		// 	disposables.push(d)
-		// })
-		// const waitForTimeout = new Promise<void>(res => { setTimeout(() => { res() }, 5000) })
-
-		// await Promise.any([waitForMount, waitForTimeout,])
-		// disposables.forEach(d => d.dispose())
+		// A fresh rich shell can report an initial empty command as it draws its first
+		// prompt. Its completion can arrive after the first real command is sent;
+		// runCommand ignores that completion, so terminal creation doesn't wait for it.
 
 		return terminal
 
@@ -397,10 +389,15 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 
 	createPersistentTerminal: ITerminalToolService['createPersistentTerminal'] = async ({ cwd }) => {
 		const terminalId = this.getValidNewTerminalId();
-		const config = { name: persistentTerminalNameOfId(terminalId), title: persistentTerminalNameOfId(terminalId) }
-		const terminal = await this._createTerminal({ cwd, config, })
-		this.persistentTerminalInstanceOfId[terminalId] = terminal
-		return terminalId
+		this._reservedPersistentTerminalIds.add(terminalId)
+		try {
+			const config = { name: persistentTerminalNameOfId(terminalId), title: persistentTerminalNameOfId(terminalId) }
+			const terminal = await this._createTerminal({ cwd, config, })
+			this.persistentTerminalInstanceOfId[terminalId] = terminal
+			return terminalId
+		} finally {
+			this._reservedPersistentTerminalIds.delete(terminalId)
+		}
 	}
 
 	async killPersistentTerminal(terminalId: string) {
@@ -821,7 +818,18 @@ export class TerminalToolService extends Disposable implements ITerminalToolServ
 						const captured = outputTracker?.take() ?? null
 						if (doneToken === null) {
 							// Persistent terminal: not disposed, so the first completion
-							// is the intended hand-back point.
+							// is the intended hand-back point. A freshly started shell can
+							// finish an initial empty command at the same moment the first
+							// real command is sent; accepting that would resolve this call
+							// as an empty exit-0 success while the real command still runs
+							// (and a retry would submit it twice). This call sent a non-empty
+							// command, so an empty finished command cannot be ours. Gate this on
+							// rich detection: shells using FinalTerm-style integration report
+							// an empty command line for every command, not just the startup one.
+							const emptyStartupCompletion = cmdCap.hasRichCommandDetection
+								&& command.trim().length > 0
+								&& !(cmd.command ?? '').trim().length
+							if (emptyStartupCompletion) return
 							resolveReason = { type: 'done', exitCode: cmd.exitCode ?? 0 };
 							result = output
 							l.dispose()
