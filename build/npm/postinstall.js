@@ -162,6 +162,16 @@ for (let dir of dirs) {
 		if (process.env['VSCODE_REMOTE_LDFLAGS']) { opts.env['LDFLAGS'] = process.env['VSCODE_REMOTE_LDFLAGS']; }
 		if (process.env['VSCODE_REMOTE_NODE_GYP']) { opts.env['npm_config_node_gyp'] = process.env['VSCODE_REMOTE_NODE_GYP']; }
 
+		if (process.platform === 'win32') {
+			// node-pty 1.2.0's Windows source uses std::erase_if, which is C++20,
+			// while the Node 20 headers this remote build targets pass /std:c++17.
+			// The desktop's Electron 34 headers already pass C++20. _CL_ is MSVC's
+			// append-after environment variable, so the later standard wins for
+			// node-pty and the other native modules in this install; it changes only
+			// the compiler standard, not the Node server target.
+			opts.env['_CL_'] = `${opts.env['_CL_'] ?? ''} /std:c++20`.trim()
+		}
+
 		const globalGypPath = path.join(os.homedir(), '.gyp');
 		const globalInclude = path.join(globalGypPath, 'include.gypi');
 		const tempGlobalInclude = path.join(globalGypPath, 'include.gypi.bak');
