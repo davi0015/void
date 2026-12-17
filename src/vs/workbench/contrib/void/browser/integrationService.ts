@@ -677,24 +677,32 @@ class IntegrationService extends Disposable implements IIntegrationService {
 		const thread = this._chatThreadService.getThreadWithMessages(threadId)
 		if (!thread) return undefined
 
-		// The agent loop creates ONE assistant message per LLM request — so a
-		// multi-step turn has its narration split across several assistant
-		// messages, interleaved with tool results. The user message that started
-		// this turn is the last 'user' message (queued follow-ups aren't appended
-		// until their own turn starts). Everything the model said this turn is
-		// the answer — sending only the last assistant message silently drops
-		// intermediate narration (e.g. "File 1: …" before reading File 2).
+		// One final per turn: the LAST assistant message of the turn, i.e. what
+		// the agent closed with. The agent loop creates one assistant message
+		// per LLM request, so a multi-step turn has intermediate narration
+		// interleaved with tool results ("let me check X…", tool chatter).
+		// Those are intermediate state — the editor shows them; an external
+		// surface only needs the closing message. (An earlier version joined
+		// every assistant message of the turn into one blob; that made each
+		// external reply carry the whole tool interaction.)
 		const messages = thread.messages
 		const lastUserIdx = messages.map(m => m.role).lastIndexOf('user')
-		const parts: string[] = []
-		for (let i = lastUserIdx + 1; i < messages.length; i++) {
+		let text = ''
+		for (let i = messages.length - 1; i > lastUserIdx; i--) {
 			const m = messages[i]
-			if (m.role === 'assistant' && m.displayContent.trim() !== '')
-				parts.push(m.displayContent)
+			if (m.role === 'assistant' && m.displayContent.trim() !== '') {
+				text = m.displayContent
+				break
+			}
 		}
-		const text = parts.length > 0
-			? parts.join('\n\n')
-			: ([...messages].reverse().find(m => m.role === 'assistant')?.displayContent ?? '')
+		// Fallback for the rare empty turn (aborted/errored before any closing
+		// text): the last assistant message of the thread, if any.
+		if (text === '') {
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const m = messages[i]
+				if (m.role === 'assistant') { text = m.displayContent; break }
+			}
+		}
 
 		const usage: LLMUsage | undefined = this._chatThreadService.latestUsageOfThreadId[threadId]
 		return { text, usage }
