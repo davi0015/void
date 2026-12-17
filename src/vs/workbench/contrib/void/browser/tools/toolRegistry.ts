@@ -4,7 +4,8 @@ import { ChatMode } from '../../common/voidSettingsTypes.js'
 import { ToolDefinitionCore } from './toolTypes.js'
 import { collectSubagentToolCore } from './collectSubagent.tool.js'
 import { cancelSubagentToolCore } from './cancelSubagent.tool.js'
-import { archiveSubagentToolCore } from './archiveSubagent.tool.js'
+import { archiveSubagentToolCore, unarchiveSubagentToolCore } from './archiveSubagent.tool.js'
+import { deleteSubagentToolCore } from './deleteSubagent.tool.js'
 import { readFileToolCore } from './readFile.tool.js'
 import { lsDirToolCore } from './lsDir.tool.js'
 import { getDirTreeToolCore } from './getDirTree.tool.js'
@@ -65,6 +66,8 @@ export const toolDefinitionOfToolName: Partial<{ [T in BuiltinToolName]: ToolDef
 	collect_subagent: collectSubagentToolCore,
 	cancel_subagent: cancelSubagentToolCore,
 	archive_subagent: archiveSubagentToolCore,
+	unarchive_subagent: unarchiveSubagentToolCore,
+	delete_subagent: deleteSubagentToolCore,
 	send_message: sendMessageToolCore,
 	list_children: listChildrenToolCore,
 	wake: wakeToolCore,

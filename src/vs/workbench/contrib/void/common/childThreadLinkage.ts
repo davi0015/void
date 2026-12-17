@@ -154,7 +154,24 @@ export type ChildThreadSummary = {
 	current: ChildCurrentStep | null
 	/** The model its last run was sent with, `provider/model`, when that is known. */
 	lastRunModel: string | null
+	/** The reasoning level its last run was explicitly routed with, when one was set. */
+	lastRunReasoningEffort: string | null
+	/**
+	 * Age of the current run in milliseconds, or null when the child is not running.
+	 * Unlike `current.elapsedMs` (the current step), this does not reset at a step boundary.
+	 */
+	runElapsedMs: number | null
 }
+
+/**
+ * The three states the composer groups children by: a live run, a failed last run, or
+ * anything that has settled otherwise. Error is carved out of idle so a failure is not
+ * counted away among a fan-out's finished children, and a previous run's error on a child
+ * that is running again must not out-rank the run in flight.
+ */
+export type SubagentLifecycle = 'running' | 'error' | 'idle'
+export const subagentLifecycleOf = (child: Pick<ChildThreadSummary, 'running' | 'resultStatus'>): SubagentLifecycle =>
+	child.running ? 'running' : child.resultStatus === 'error' ? 'error' : 'idle'
 
 /**
  * The non-blocking "what is it doing" a manager needs on a running child.
@@ -220,6 +237,21 @@ export const childCurrentStepOf = (
 		startedAt: new Date(started).toISOString(),
 		elapsedMs: Math.max(0, now - started),
 	}
+}
+
+/**
+ * A running child's age, the way the status reads it: seconds under a minute, then
+ * minutes and seconds, then hours and minutes. This is deliberately the run's age,
+ * never the current step's, because the step clock resets at every tool or model
+ * boundary and a timer that resets is not a timer.
+ */
+export const formatRunElapsedOf = (ms: number): string => {
+	const seconds = Math.max(0, Math.floor(ms / 1000))
+	if (seconds < 60) return `${seconds}s`
+	const minutes = Math.floor(seconds / 60)
+	if (minutes < 60) return `${minutes}m ${seconds % 60}s`
+	const hours = Math.floor(minutes / 60)
+	return `${hours}h ${minutes % 60}m`
 }
 
 /**

@@ -43,6 +43,11 @@ const CHILD_REPORT = 'CHILD-REPORT: the agent has twenty-five builtin tools.'
 const SECOND_TASK = 'SECOND-MARKER: now check the count again'
 const SECOND_REPORT = 'SECOND-REPORT: still twenty-five.'
 const ALIAS = 'counter'
+/// A provider error that is not retried: a simple first request has nothing to trim,
+/// so the child reaches its `error` outcome after one attempt instead of sitting out
+/// three retries (`CHAT_RETRIES` * `RETRY_DELAY`).
+const CHILD_OVERFLOW = 'Error: 400 This model\'s maximum context length is 8192 tokens. ' +
+	'However, your messages resulted in 12000 tokens. Please reduce the length of the messages.'
 
 /// Fixed per-request cost, so the rollup arithmetic below is exact rather than
 /// approximate. One request per turn: the stubbed model returns text and no tool calls.
@@ -78,6 +83,19 @@ async function answerNextRequest(page) {
  */
 function domHas(page, needle) {
 	return page.evaluate((n) => (document.body.textContent ?? '').includes(n), needle)
+}
+
+/** Opens the composer's subagent list the way a pointer does. */
+async function hoverSubagentChip(page) {
+	await page.evaluate(() => {
+		const el = document.querySelector('[data-void-running-subagents]')
+		if (!(el instanceof HTMLElement)) throw new Error('the running subagents chip is not in the DOM')
+		// The floating-ui hover interaction listens natively for mouseenter; React's
+		// synthetic onMouseEnter is derived from mouseover. Dispatch both so either
+		// listener sees the same pointer move.
+		el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }))
+		el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+	})
 }
 
 /** Puts one user message on the current thread through the real message store. */
@@ -1889,6 +1907,252 @@ describe('subagent delegation', () => {
 		})
 	})
 
+	test('an errored child reports back while its sibling is still running', async (t) => {
+		await h.withScenario('subagent/error-report', async (s) => {
+			const parent = await scenario(s.page)
+			await s.page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), parent.id)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const busy = await spawnChild(s.page, { threadId: parent.id, alias: 'busy', task: 'TASK-ERROR-BUSY', toolId: 'call-error-busy' })
+			assert.equal(busy.rowType, 'success', `busy spawn failed: ${JSON.stringify(busy)}`)
+			const busyId = busy.handle?.childThreadId
+			assert.ok(busyId, 'fixture: the busy child has no id')
+
+			// The second child needs a failing transport, so it is spawned after the busy
+			// child has already reached the held request. A fresh stub replaces the
+			// function only; the held request stays held, which is what keeps the sibling
+			// running while the other settles.
+			assert.ok(await waitFor(() => s.page.evaluate(() => (globalThis.__voidPendingLLMRequests ?? [])
+				.some(opts => JSON.stringify(opts ?? {}).includes('TASK-ERROR-BUSY')))), 'the busy child never reached its held request')
+			await h.stubLLM(s.page, 'unused', { usage: STUB_USAGE, error: CHILD_OVERFLOW })
+			const reported = await spawnChild(s.page, { threadId: parent.id, alias: 'failed', task: 'TASK-ERROR-FAILED', toolId: 'call-error-reported' })
+			const failedId = reported.handle?.childThreadId
+			assert.ok(failedId, 'fixture: the errored child has no id')
+
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'error', failedId), { tries: 200, ms: 100 }), 'fixture: the second child did not settle as error')
+			assert.equal(await s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', busyId), true, 'control: the sibling is still running')
+			assert.deepEqual(await s.page.evaluate((id) => globalThis.__voidChatThreadService.listWakeRules(id).length, parent.id), 0, 'fixture: no wake rule is armed')
+
+			// The parent was not running a turn; `_runToolCall` by hand leaves its stream state
+			// at the direct-call value, so clear it to make the automatic wake deliverable.
+			await s.page.evaluate((id) => globalThis.__voidChatThreadService._setStreamState(id, undefined), parent.id)
+			const wakeTurn = await waitFor(async () => {
+				const texts = await s.page.evaluate((threadId) => globalThis.__voidChatThreadService.state.allThreads[threadId].messages
+					.filter(m => m.role === 'user')
+					.map(m => m.displayContent ?? m.content ?? ''), parent.id)
+				return texts.find(text => text.includes('<wake')) ?? null
+			}, { tries: 100, ms: 100 })
+			t.diagnostic(`error report wake: ${JSON.stringify(wakeTurn)?.slice(0, 400)}`)
+			assert.ok(wakeTurn, 'the errored child was not reported while its sibling was still running')
+			assert.match(wakeTurn, /rule="auto"/)
+			assert.match(wakeTurn, /failed: error/, 'the automatic wake did not name the errored child')
+			assert.match(wakeTurn, /maximum context length/, 'the automatic wake did not carry the error report')
+			assert.equal(await s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning === 'LLM', busyId), true, 'control: the sibling stopped running during the report')
+		})
+	})
+
+	test('the composer tracks running, idle, and errored children separately', async (t) => {
+		await h.withScenario('subagent/status-error', async (s) => {
+			const parent = await scenario(s.page)
+			await s.page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), parent.id)
+
+			// One child finishes, one fails, and one keeps running. Each step re-stubs the
+			// transport; the held request of the running child is completed before the next
+			// stub is installed, so nothing here depends on request ordering.
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+			const idle = await spawnChild(s.page, { threadId: parent.id, alias: 'idle-one', task: 'TASK-STATUS-IDLE', toolId: 'call-status-idle' })
+			assert.ok(idle.handle?.childThreadId, 'fixture: the idle child has no id')
+			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-STATUS-IDLE'), { tries: 200, ms: 100 }), 'fixture: the idle child was never held')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'done', idle.handle.childThreadId), { tries: 200, ms: 100 }), 'fixture: the idle child did not finish')
+
+			await h.stubLLM(s.page, 'unused', { usage: STUB_USAGE, error: CHILD_OVERFLOW })
+			const failed = await spawnChild(s.page, { threadId: parent.id, alias: 'failed-one', task: 'TASK-STATUS-FAILED', toolId: 'call-status-failed' })
+			assert.ok(failed.handle?.childThreadId, 'fixture: the errored child has no id')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'error', failed.handle.childThreadId), { tries: 200, ms: 100 }), 'fixture: the errored child did not settle as error')
+
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+			const running = await spawnChild(s.page, { threadId: parent.id, alias: 'running-one', task: 'TASK-STATUS-RUNNING', toolId: 'call-status-running' })
+			assert.ok(running.handle?.childThreadId, 'fixture: the running child has no id')
+			assert.ok(await waitFor(() => s.page.evaluate(() => (globalThis.__voidPendingLLMRequests ?? [])
+				.some(opts => JSON.stringify(opts ?? {}).includes('TASK-STATUS-RUNNING')))), 'fixture: the running child never reached its held request')
+
+			const chip = await waitFor(() => s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-running-subagents]')
+				return el ? {
+					text: (el.textContent ?? '').trim(),
+					running: el.getAttribute('data-void-running-subagents'),
+					error: el.getAttribute('data-void-error-subagents'),
+				} : null
+			}), { tries: 100, ms: 100 })
+			t.diagnostic(`status chip: ${JSON.stringify(chip)}`)
+			assert.ok(chip, 'the status chip disappeared while a child was running')
+			assert.equal(chip.running, '1', `the chip did not count the running child: ${JSON.stringify(chip)}`)
+			assert.equal(chip.error, '1', `the chip did not track the errored child: ${JSON.stringify(chip)}`)
+			assert.equal(chip.text, '1 running · 1 error', `the chip did not show running and error together: ${JSON.stringify(chip)}`)
+
+			await s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-running-subagents]')
+				if (el instanceof HTMLElement) el.click()
+			})
+			const menu = await waitFor(() => s.page.evaluate(() => {
+				const header = document.querySelector('[data-void-subagent-menu]')?.firstElementChild?.textContent ?? null
+				const items = [...document.querySelectorAll('[data-void-subagent-menu-item]')]
+					.map(el => ({ id: el.getAttribute('data-void-subagent-menu-item'), text: (el.textContent ?? '').trim() }))
+				return items.length ? { header, items } : null
+			}), { tries: 100, ms: 100 })
+			t.diagnostic(`status menu: ${JSON.stringify(menu)}`)
+			assert.ok(menu, 'the status chip did not open the child list')
+			assert.equal(menu.header, '1 running · 1 idle · 1 error', `the menu header did not split the three states: ${JSON.stringify(menu.header)}`)
+			const failedItem = menu.items.find(item => item.id === failed.handle.childThreadId)
+			const idleItem = menu.items.find(item => item.id === idle.handle.childThreadId)
+			const runningItem = menu.items.find(item => item.id === running.handle.childThreadId)
+			assert.ok(failedItem && failedItem.text.includes('error'), `the errored child is not labelled error: ${JSON.stringify(failedItem)}`)
+			assert.ok(idleItem && idleItem.text.includes('done'), `the idle child is not labelled with its outcome: ${JSON.stringify(idleItem)}`)
+			assert.ok(runningItem && runningItem.text.includes('running'), `the running child is not labelled running: ${JSON.stringify(runningItem)}`)
+			assert.ok(await waitFor(() => s.page.evaluate(() => !!document.querySelector('[data-void-subagent-status="error"]')), { tries: 100, ms: 100 }), 'the parent row did not show an error badge for the failed child')
+
+			// Settle the last running child: the chip must stay for the error it still tracks.
+			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-STATUS-RUNNING'), { tries: 200, ms: 100 }), 'fixture: the running child was never held')
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.allThreads[id]?.resultStatus === 'done', running.handle.childThreadId), { tries: 200, ms: 100 }), 'fixture: the running child did not settle')
+			const after = await waitFor(() => s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-running-subagents]')
+				return el ? {
+					text: (el.textContent ?? '').trim(),
+					running: el.getAttribute('data-void-running-subagents'),
+					error: el.getAttribute('data-void-error-subagents'),
+				} : null
+			}), { tries: 100, ms: 100 })
+			t.diagnostic(`status chip after settle: ${JSON.stringify(after)}`)
+			assert.ok(after, 'the status chip disappeared while an errored child was still tracked')
+			assert.equal(after.running, '0', `the settled running child was still counted: ${JSON.stringify(after)}`)
+			assert.equal(after.error, '1', `the error count did not survive the last run settling: ${JSON.stringify(after)}`)
+			assert.equal(after.text, '1 error', `the chip did not show the remaining error: ${JSON.stringify(after)}`)
+		})
+	})
+
+	test('the running chip lists running and idle children with model and route, and opens the one clicked', async (t) => {
+		await h.withScenario('subagent/hover-children', async (s) => {
+			const parent = await scenario(s.page)
+			await s.page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), parent.id)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const spawned = await s.page.evaluate((parentId) => {
+				const svc = globalThis.__voidChatThreadService
+				// One child is explicitly routed to a model with reasoning levels, the other
+				// inherits the chat's model. The first stays held; the second is answered below.
+				const alpha = svc.startSubagent({ parentThreadId: parentId, toolCallId: 'call-hover-alpha', alias: 'alpha', task: 'TASK-HOVER-ALPHA', model: 'openAI/o3', reasoningEffort: 'high' })
+				const beta = svc.startSubagent({ parentThreadId: parentId, toolCallId: 'call-hover-beta', alias: 'beta', task: 'TASK-HOVER-BETA' })
+				return { alphaId: alpha.childThreadId, betaId: beta.childThreadId }
+			}, parent.id)
+			t.diagnostic(`hover children: ${JSON.stringify(spawned)}`)
+			assert.ok(spawned.alphaId && spawned.betaId, 'fixture: both children did not start')
+
+			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-HOVER-BETA')), 'the idle child was never held')
+			assert.ok(await waitFor(() => s.page.evaluate((pid) => {
+				const svc = globalThis.__voidChatThreadService
+				return svc.listChildThreads(pid).some(c => c.alias === 'beta' && c.running === false)
+			}, parent.id), { tries: 200, ms: 100 }), 'the second child never settled')
+			assert.equal(await s.page.evaluate((id) => globalThis.__voidChatThreadService.streamState[id]?.isRunning !== undefined, spawned.alphaId), true, 'control: the first child is still running')
+
+			const chip = await waitFor(() => s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-running-subagents]')
+				return el ? (el.textContent ?? '').trim() : null
+			}), { tries: 100, ms: 100 })
+			assert.equal(chip, '1 running', 'the composer chip should count only running children')
+
+			// The chip is now a menu: with more than one child a click opens the list
+			// instead of silently going to the first one.
+			await s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-running-subagents]')
+				if (el instanceof HTMLElement) el.click()
+			})
+			const menu = await waitFor(() => s.page.evaluate(() => {
+				const items = [...document.querySelectorAll('[data-void-subagent-menu-item]')]
+				return items.length ? items.map(el => ({ id: el.getAttribute('data-void-subagent-menu-item'), text: (el.textContent ?? '').trim() })) : null
+			}), { tries: 100, ms: 100 })
+			t.diagnostic(`subagent menu: ${JSON.stringify(menu)}`)
+			assert.ok(menu, 'clicking the chip with two children did not open the subagent list')
+			assert.equal(await s.page.evaluate((pid) => globalThis.__voidChatThreadService.state.currentThreadId === pid, parent.id), true, 'clicking the chip jumped to a child instead of opening the list')
+			assert.equal(menu.length, 2, `the list should show both children, got ${JSON.stringify(menu)}`)
+			const alphaItem = menu.find(item => item.id === spawned.alphaId)
+			const betaItem = menu.find(item => item.id === spawned.betaId)
+			assert.ok(alphaItem, 'the running child is missing from the list')
+			assert.ok(betaItem, 'the idle child is missing from the list')
+			assert.ok(alphaItem.text.includes('running'), `the running child is not labelled running: ${alphaItem.text}`)
+			assert.ok(betaItem.text.includes('done'), `the idle child is not labelled with how it ended: ${betaItem.text}`)
+			assert.ok(alphaItem.text.includes('openAI/o3'), `the running child does not show its model: ${alphaItem.text}`)
+			assert.ok(alphaItem.text.includes('reasoning: high'), `the running child does not show its reasoning level: ${alphaItem.text}`)
+			assert.ok(betaItem.text.includes('ollama/qwen2.5-coder:7b'), `the idle child does not show its model: ${betaItem.text}`)
+			assert.ok(!betaItem.text.includes('reasoning:'), `a child with no reasoning level showed one: ${betaItem.text}`)
+
+			// Picking the second child opens that one, not the first.
+			await s.page.evaluate((id) => {
+				document.querySelector(`[data-void-subagent-menu-item="${id}"]`)?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+			}, spawned.betaId)
+			assert.ok(await waitFor(() => s.page.evaluate((id) => globalThis.__voidChatThreadService.state.currentThreadId === id, spawned.betaId)), 'clicking an idle child entry did not open it')
+
+			// Back on the parent, hover opens the same list (no click), so with the pointer
+			// either child can be picked.
+			await s.page.evaluate(async (id) => { await globalThis.__voidChatThreadService.switchToThread(id) }, parent.id)
+			await waitFor(() => s.page.evaluate(() => !document.querySelector('[data-void-subagent-menu]')), { tries: 100, ms: 100 })
+			await hoverSubagentChip(s.page)
+			const hovered = await waitFor(() => s.page.evaluate(() => {
+				const items = [...document.querySelectorAll('[data-void-subagent-menu-item]')]
+				return items.length ? items.map(el => el.getAttribute('data-void-subagent-menu-item')) : null
+			}), { tries: 100, ms: 100 })
+			t.diagnostic(`hovered list: ${JSON.stringify(hovered)}`)
+			assert.ok(hovered && hovered.includes(spawned.alphaId) && hovered.includes(spawned.betaId), 'hovering the chip did not show both children')
+		})
+	})
+
+	test('the status timer counts the run, not the current step', async (t) => {
+		await h.withScenario('subagent/run-timer', async (s) => {
+			const parent = await scenario(s.page)
+			await s.page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), parent.id)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const childId = await s.page.evaluate((parentId) => globalThis.__voidChatThreadService.startSubagent({
+				parentThreadId: parentId,
+				toolCallId: 'call-timer',
+				alias: 'slow',
+				task: 'TASK-RUN-TIMER',
+			}).childThreadId, parent.id)
+			assert.ok(childId, 'fixture: the child did not start')
+			assert.ok(await waitFor(() => s.page.evaluate(() => (globalThis.__voidPendingLLMRequests ?? []).length > 0), { tries: 200, ms: 100 }), 'the child never reached its held request')
+
+			const readTimer = () => s.page.evaluate((id) => {
+				const item = document.querySelector(`[data-void-subagent-menu-item="${id}"]`)
+				if (!item) return null
+				// The new status carries the run age as a millisecond attribute; the old
+				// one printed only the current step's age, which is the resetting number
+				// this test exists to catch.
+				const explicit = item.querySelector('[data-void-subagent-menu-elapsed]')?.getAttribute('data-void-subagent-menu-elapsed')
+				if (explicit !== null && explicit !== undefined) return Math.floor(Number(explicit) / 1000)
+				const match = (item.textContent ?? '').match(/\((\d+)s\)/)
+				return match ? Number(match[1]) : null
+			}, childId)
+
+			// Age the first step, open the menu, then move the per-step clock to now. A
+			// timer that is the step's age drops to 1s; the run's age must not move.
+			await sleep(2200)
+			await hoverSubagentChip(s.page)
+			const before = await waitFor(readTimer, { tries: 100, ms: 100 })
+			const reset = await s.page.evaluate((id) => {
+				const svc = globalThis.__voidChatThreadService
+				const old = svc._stepStartedAtOfThreadId.get(id) ?? null
+				svc._stepStartedAtOfThreadId.set(id, Date.now())
+				svc._onDidChangeStreamState.fire({ threadId: id })
+				return { old, now: svc._stepStartedAtOfThreadId.get(id) ?? null }
+			}, childId)
+			assert.ok(reset.old !== null && reset.now !== null && reset.now > reset.old, `fixture: the step clock did not move (${JSON.stringify(reset)})`)
+			await sleep(350)
+			const after = await readTimer()
+			t.diagnostic(`run timer: before=${before}s after=${after}s stepClock=${JSON.stringify(reset)}`)
+			assert.ok(before !== null && before >= 2, `the status did not show the run's age: ${before}`)
+			assert.ok(after !== null && after >= before, `the status timer reset when the step clock moved: ${before}s -> ${after}s`)
+		})
+	})
+
 	test('a wake waits separately while its thread runs, then starts a turn directly', async (t) => {
 		await h.withScenario('subagent/wake-pending', async (s) => {
 			const parent = await scenario(s.page)
@@ -2068,7 +2332,88 @@ describe('subagent delegation', () => {
 		})
 	})
 
-	test('archiving hides a finished child from the listing, and a running one is refused', async (t) => {
+	test('delete_subagent warns and waits for approval, and refuses a child still running', async (t) => {
+		await h.withScenario('subagent/delete', async (s) => {
+			const parent = await scenario(s.page)
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
+
+			const spawned = await spawnChild(s.page, { threadId: parent.id, alias: 'doomed', task: 'TASK-DELETE', toolId: 'call-delete-spawn' })
+			assert.equal(spawned.rowType, 'success', `spawn failed: ${JSON.stringify(spawned)}`)
+			const childId = spawned.handle?.childThreadId
+			assert.ok(childId, 'the spawn returned no child handle')
+
+			// A working child cannot be deleted. The service check is what the tool will hit
+			// after any approval, so exercising it directly keeps the refusal observable here.
+			const refusal = await s.page.evaluate(({ parentId }) => {
+				const svc = globalThis.__voidChatThreadService
+				try {
+					svc.deleteSubagent({ parentThreadId: parentId, alias: 'doomed' })
+					return null
+				} catch (e) {
+					return String(e?.message ?? e)
+				}
+			}, { parentId: parent.id })
+			t.diagnostic(`delete while running: ${JSON.stringify(refusal)}`)
+			assert.match(refusal ?? '', /still running|waiting/, 'a running child was not refused deletion')
+			assert.ok(await s.page.evaluate((id) => !!globalThis.__voidChatThreadService.state.allThreads[id], childId), 'a refused delete removed the child anyway')
+
+			// Settle the child, then mark its report collected so the automatic wake cannot
+			// start a parent turn while the deletion approval is parked.
+			assert.ok(await waitFor(() => answerRequestFor(s.page, 'TASK-DELETE')), 'the child was never held')
+			await waitFor(() => s.page.evaluate((pid) => globalThis.__voidChatThreadService.listChildThreads(pid).every(c => !c.running), parent.id), { tries: 200, ms: 100 })
+			await s.page.evaluate(async ({ parentId, id }) => {
+				const svc = globalThis.__voidChatThreadService
+				await svc._runToolCall(parentId, 'collect_subagent', 'call-delete-collect', undefined, { preapproved: false, unvalidatedToolParams: { children: [id], timeout_seconds: 0 } })
+			}, { parentId: parent.id, id: childId })
+
+			const pending = await s.page.evaluate(async ({ parentId, id }) => {
+				const svc = globalThis.__voidChatThreadService
+				const res = await svc._runToolCall(parentId, 'delete_subagent', 'call-delete', undefined, {
+					preapproved: false,
+					unvalidatedToolParams: { alias: 'doomed' },
+				})
+				const row = svc.state.allThreads[parentId].messages.find(m => m.id === 'call-delete')
+				return {
+					awaiting: res.awaitingUserApproval === true,
+					rowType: row?.type,
+					childPresent: !!svc.state.allThreads[id],
+					stream: svc.streamState[parentId]?.isRunning ?? null,
+				}
+			}, { parentId: parent.id, id: childId })
+			t.diagnostic(`delete pending: ${JSON.stringify(pending)}`)
+			assert.equal(pending.awaiting, true, 'the delete tool did not pause for approval')
+			assert.equal(pending.rowType, 'tool_request', `the delete tool did not render as a pending request: ${JSON.stringify(pending)}`)
+			assert.equal(pending.stream, 'awaiting_user', 'the parent did not park for the deletion approval')
+			assert.equal(pending.childPresent, true, 'the child was deleted before the user approved')
+
+			const warning = await waitFor(() => s.page.evaluate(() => {
+				const el = document.querySelector('[data-void-delete-subagent-warning]')
+				return el ? (el.textContent ?? '').trim() : null
+			}), { tries: 100, ms: 100 })
+			t.diagnostic(`delete warning: ${JSON.stringify(warning)}`)
+			assert.ok(warning && /permanent/i.test(warning), `the deletion warning did not render: ${warning}`)
+			assert.ok(warning.includes('Files it changed stay on disk'), `the warning did not say what survives deletion: ${warning}`)
+
+			// Un-hang the transport so the post-approval parent turn can finish, then approve.
+			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE })
+			await s.page.evaluate((threadId) => globalThis.__voidChatThreadService.approveLatestToolRequest(threadId), parent.id)
+			const deleted = await waitFor(() => s.page.evaluate(({ parentId, id }) => {
+				const svc = globalThis.__voidChatThreadService
+				const row = svc.state.allThreads[parentId].messages.find(m => m.id === 'call-delete')
+				if (svc.state.allThreads[id] !== undefined || row?.type !== 'success') return null
+				return { rowType: row.type, children: svc.listChildThreads(parentId).map(c => c.alias) }
+			}, { parentId: parent.id, id: childId }), { tries: 200, ms: 100 })
+			t.diagnostic(`delete result: ${JSON.stringify(deleted)}`)
+			assert.ok(deleted, 'the approved delete did not remove the child')
+			assert.deepEqual(deleted.children, [], 'the deleted child is still listed')
+			assert.ok(await waitFor(() => s.readThread(childId) === undefined), 'the deleted child metadata is still on disk')
+			assert.ok(await waitFor(() => domHas(s.page, 'Deleted subagent'), { tries: 100, ms: 100 }), 'the delete tool row did not render')
+			assert.ok(await waitFor(() => s.page.evaluate(() => !document.querySelector('[data-void-delete-subagent-warning]')), { tries: 100, ms: 100 }), 'the deletion warning stayed after the tool succeeded')
+			await h.waitForRunEnd(s.page, { threadId: parent.id, timeoutMs: 30000 }).catch(() => { })
+		})
+	})
+
+	test('archiving hides a finished child, unarchiving restores it, and a running one is refused', async (t) => {
 		await h.withScenario('subagent/archive', async (s) => {
 			const parent = await scenario(s.page)
 			await h.stubLLM(s.page, CHILD_REPORT, { usage: STUB_USAGE, hang: true })
@@ -2116,6 +2461,24 @@ describe('subagent delegation', () => {
 			t.diagnostic(`list_children: default=${viaTool.dflt} archived=${viaTool.all}`)
 			assert.equal(viaTool.dflt, 0, 'list_children must hide the archived child by default')
 			assert.equal(viaTool.all, 1, 'list_children with include_archived must show it')
+
+			// Unarchiving puts it back in the default listing and clears the flag. The row
+			// must render too: a missing UI entry for the new tool would be silent.
+			const unarchived = await s.page.evaluate(async (threadId) => {
+				const svc = globalThis.__voidChatThreadService
+				await svc._runToolCall(threadId, 'unarchive_subagent', 'call-unarchive', undefined, {
+					preapproved: false,
+					unvalidatedToolParams: { alias: 'solo' },
+				})
+				const row = svc.state.allThreads[threadId].messages.find(m => m.id === 'call-unarchive')
+				return { type: row?.type, content: row?.content ?? '' }
+			}, parent.id)
+			assert.equal(unarchived.type, 'success', `unarchive failed: ${JSON.stringify(unarchived)}`)
+			listed = await s.page.evaluate((id) => globalThis.__voidChatThreadService.listChildThreads(id).map(c => c.alias), parent.id)
+			assert.deepEqual(listed, ['solo'], 'an unarchived child must be back in the default listing')
+			const withArchivedAfter = await s.page.evaluate((id) => globalThis.__voidChatThreadService.listChildThreads(id, { includeArchived: true }).map(c => ({ alias: c.alias, archived: c.archived })), parent.id)
+			assert.deepEqual(withArchivedAfter, [{ alias: 'solo', archived: false }], 'unarchiving did not clear the archived flag')
+			assert.ok(await waitFor(() => domHas(s.page, 'Unarchived subagent'), { tries: 100, ms: 100 }), 'the unarchive tool row did not render')
 		})
 	})
 })

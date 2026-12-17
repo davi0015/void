@@ -107,23 +107,26 @@ suite('ToolAvailability', () => {
 		}
 	});
 
-	test('every tool is graded, and the grade agrees with approval except for delegation', () => {
+	test('every tool is graded, and approval agrees with the grade outside delegation', () => {
 		// The grade answers a different question from the approval tier: what the tool
-		// does, not whether a call to it is prompted. They agree for every tool today
-		// except delegation — and delegation is the case that proves they are not the
-		// same fact, because it needs no approval and can still start a writer. Asserting
-		// the agreement keeps the two tables from drifting apart silently; the assertion
-		// that delegation is *not* in the approval table keeps this test from passing for
-		// the wrong reason.
+		// does, not whether a call to it is prompted. Outside delegation they agree, which
+		// keeps the two tables from drifting apart silently. Delegation is the case that
+		// proves they are not the same fact: spawning or steering a child needs no prompt
+		// and can still change the workspace, while deleting a child is destructive enough
+		// to be approval-gated. The assertions below make each of those deliberate.
 		for (const toolName of tools) {
 			const level = levelOfBuiltinToolName[toolName]
 			assert.ok(level === 1 || level === 2 || level === 3, `${toolName} has no rung: ${level}`);
 
 			if (delegationToolNames.has(toolName)) {
 				assert.strictEqual(level, 3, `${toolName} delegates but is not on the top rung`);
-				assert.ok(
-					!(toolName in approvalTypeOfBuiltinToolName),
-					`${toolName} needs approval now, so "delegation needs none" is no longer the reason it cannot be graded by approval`,
+				// Deleting a child's thread is the one delegation call that is destructive:
+				// it is deliberately approval-gated like a file deletion. Every other
+				// delegation call starts, steers, joins or hides work without a prompt.
+				assert.strictEqual(
+					approvalTypeOfBuiltinToolName[toolName],
+					toolName === 'delete_subagent' ? 'delete' : undefined,
+					`${toolName} has an unexpected approval tier`,
 				);
 				continue
 			}

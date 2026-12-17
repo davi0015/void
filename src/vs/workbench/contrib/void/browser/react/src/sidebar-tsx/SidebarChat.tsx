@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------*/
 
 import React, { ButtonHTMLAttributes, FormEvent, FormHTMLAttributes, Fragment, KeyboardEvent, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { autoUpdate, flip, offset, shift, useFloating, useHover, useInteractions, safePolygon } from '@floating-ui/react';
 import { flushSync } from 'react-dom';
 
 
@@ -23,6 +24,7 @@ import { ChatMode, displayInfoOfProviderName, FeatureName, isFeatureNameDisabled
 import { ICommandService } from '../../../../../../../platform/commands/common/commands.js';
 import { WarningBox } from '../void-settings-tsx/WarningBox.js';
 import { getModelCapabilities, getIsReasoningEnabledState } from '../../../../common/modelCapabilities.js';
+import { formatRunElapsedOf, subagentLifecycleOf } from '../../../../common/childThreadLinkage.js';
 import { File, Check, Dot, FileIcon, ImageIcon, Pencil, Undo, Undo2, X, Flag, Copy as CopyIcon, Info, CirclePlus, Ellipsis, Folder, ALargeSmall, TypeOutline, Text, RefreshCw, TerminalSquare, Lock, MoveRight, FileWarning, Scissors, AlertTriangle, Brain, Clock, ArrowUp } from 'lucide-react';
 import { ChatMessage, CompactionInfo, StagingSelectionItem, ToolMessage } from '../../../../common/chatThreadServiceTypes.js';
 import { CompactionPlan } from '../../../../common/compactionBoundary.js';
@@ -314,11 +316,17 @@ const ChatModeDropdown = ({ className }: { className: string }) => {
 // picks one behaves exactly as before roles existed. Unlike the model and the rules,
 // the role is read fresh on every request, so switching here changes the prompt on the
 // next message rather than at the next compaction.
-// How many subagents of this chat are running, in the composer row beside the setting
-// chips: "two of my children are working" is a fact about this chat, and that row is
-// where the chat's state is written. One dot and a count on purpose � the aliases and
-// what each child is doing live in the tooltip, so an idle row costs nothing and a busy
-// one costs about eight characters.
+// How subagents of this chat are doing, in the composer row beside the setting chips:
+// "two of my children are working" and "one failed" are facts about this chat, and that
+// row is where the chat's state is written. Running and error are counted separately;
+// a settled child is idle. One dot and the counts keep the idle row small. Hover or
+// click opens the list of all the chat's non-archived children — running, failed, and
+// idle — each row showing its status, model, reasoning level and live step and opening
+// that child on click. A single child still opens on a click of the chip itself. The
+// chip stays while an error is tracked after its siblings finish, so a failure does not
+// disappear when the last run settles. A running row's timer is the run's age, not the
+// current step's: the step clock resets at every model/tool boundary, which is why the
+// old tooltip's number never got large.
 const RunningSubagentsChip = () => {
 	const accessor = useAccessor()
 	const chatThreadsService = accessor.get('IChatThreadService')
@@ -329,31 +337,124 @@ const RunningSubagentsChip = () => {
 	// the stream state, not written on the thread.
 	useChildThreadActivity(threadId ?? '')
 
-	const running = threadId ? chatThreadsService.listChildThreads(threadId).filter(child => child.running) : []
-	if (running.length === 0) return null
+	const children = threadId ? chatThreadsService.listChildThreads(threadId) : []
+	const withState = children.map(child => ({ child, state: subagentLifecycleOf(child) }))
+	const running = withState.filter(entry => entry.state === 'running').map(entry => entry.child)
+	const errored = withState.filter(entry => entry.state === 'error').map(entry => entry.child)
+	const idleCount = withState.filter(entry => entry.state === 'idle').length
+	const visible = running.length > 0 || errored.length > 0
+	const [isOpen, setIsOpen] = useState(false)
+	// An open menu must tick even when the child is silent (a long model call or tool
+	// emits no state change), so the run age on screen keeps moving.
+	const [, setClockTick] = useState(0)
+	const { refs, floatingStyles, context } = useFloating({
+		open: isOpen,
+		onOpenChange: setIsOpen,
+		placement: 'top-start',
+		strategy: 'fixed',
+		middleware: [offset(6), flip({ padding: 8 }), shift({ padding: 8 })],
+		whileElementsMounted: autoUpdate,
+	})
+	const hover = useHover(context, { enabled: visible, move: false, handleClose: safePolygon() })
+	const { getReferenceProps, getFloatingProps } = useInteractions([hover])
 
-	const detail = running
-		.map(child => {
-			const step = child.current
-			const what = step ? (step.tool ?? step.detail ?? step.phase) : 'working'
-			const secs = step ? Math.max(1, Math.round(step.elapsedMs / 1000)) : null
-			return `${child.alias ?? 'subagent'} � ${what}${secs ? ` (${secs}s)` : ''}`
+	useEffect(() => {
+		if (!visible) setIsOpen(false)
+	}, [visible])
+
+	useEffect(() => {
+		if (!isOpen) return
+		const timer = setInterval(() => setClockTick(tick => tick + 1), 1000)
+		return () => clearInterval(timer)
+	}, [isOpen])
+
+	if (!visible) return null
+
+	const openChild = (childThreadId: string) => {
+		setIsOpen(false)
+		void chatThreadsService.switchToThread(childThreadId)
+	}
+	const ordered = withState
+		.sort((a, b) => {
+			const rank = { running: 0, error: 1, idle: 2 } as const
+			return rank[a.state] - rank[b.state]
 		})
-		.join('\n')
+		.map(entry => entry.child)
 
-	return <button
-		type='button'
-		data-void-running-subagents={running.length}
-		className='flex items-center gap-1 shrink-0 text-xs text-void-fg-3 select-none cursor-pointer bg-transparent border-0 p-0 hover:text-void-fg-1 transition-colors'
-		title={detail}
-		data-tooltip-id='void-tooltip'
-		data-tooltip-content={detail}
-		data-tooltip-place='top'
-		onClick={() => chatThreadsService.switchToThread(running[0].childThreadId)}
-	>
-		<span className='size-1.5 rounded-full bg-blue-500 animate-pulse' />
-		<span className='whitespace-nowrap'>{running.length} running</span>
-	</button>
+	return <>
+		<button
+			ref={refs.setReference}
+			{...getReferenceProps({
+				type: 'button',
+				className: 'flex items-center gap-1 shrink-0 text-xs text-void-fg-3 select-none cursor-pointer bg-transparent border-0 p-0 hover:text-void-fg-1 transition-colors',
+				// One child is still a direct jump, as before. With several, the chip is a
+				// menu: clicking must not silently pick the first one.
+				onClick: () => {
+					if (children.length === 1) openChild(children[0].childThreadId)
+					else setIsOpen(open => !open)
+				},
+				'aria-haspopup': 'menu',
+				'aria-expanded': isOpen,
+			})}
+			data-void-running-subagents={running.length}
+			data-void-error-subagents={errored.length}
+		>
+			<span className={`size-1.5 rounded-full ${running.length > 0 ? 'bg-blue-500 animate-pulse' : 'bg-red-500'}`} />
+			<span className='whitespace-nowrap'>
+				{[
+					running.length > 0 ? `${running.length} running` : null,
+					errored.length > 0 ? `${errored.length} error` : null,
+				].filter(Boolean).join(' · ')}
+			</span>
+		</button>
+		{isOpen && ordered.length > 0 && (
+			<div
+				ref={refs.setFloating}
+				style={floatingStyles}
+				{...getFloatingProps()}
+				data-void-subagent-menu=''
+				className='z-[100] w-80 max-h-80 overflow-y-auto rounded border border-void-border-3 bg-void-bg-1 shadow-lg py-1'
+			>
+				<div className='px-2 py-1 text-[11px] text-void-fg-4'>
+					{running.length} running · {idleCount} idle{errored.length > 0 ? ` · ${errored.length} error` : ''}
+				</div>
+				{ordered.map(child => {
+					const status = child.running ? 'running' : (child.resultStatus ?? 'idle')
+					const tone = child.running
+						? 'bg-blue-500 animate-pulse'
+						: child.resultStatus === 'error'
+							? 'bg-red-500'
+							: child.resultStatus === 'done' ? 'bg-green-500' : 'bg-yellow-500'
+					const route = [child.lastRunModel, child.lastRunReasoningEffort ? `reasoning: ${child.lastRunReasoningEffort}` : null]
+						.filter((part): part is string => !!part)
+						.join(' · ')
+					const step = child.running && child.current
+						? `${child.current.tool ?? child.current.detail ?? child.current.phase}`
+						: ''
+					return <button
+						key={child.childThreadId}
+						type='button'
+						data-void-subagent-menu-item={child.childThreadId}
+						className='w-full text-left px-2 py-1.5 hover:bg-void-bg-3 transition-colors flex flex-col gap-0.5'
+						onClick={() => openChild(child.childThreadId)}
+					>
+						<span className='flex items-center gap-1.5 min-w-0'>
+							<span className={`size-1.5 rounded-full flex-shrink-0 ${tone}`} />
+							<span className='truncate text-xs text-void-fg-2'>{child.alias ?? 'subagent'}</span>
+							<span className='ml-auto text-[11px] text-void-fg-4 flex-shrink-0'>
+								{status}
+								{child.running && child.runElapsedMs !== null && (
+									<span data-void-subagent-menu-elapsed={child.runElapsedMs}> · {formatRunElapsedOf(child.runElapsedMs)}</span>
+								)}
+							</span>
+						</span>
+						{route && <span className='pl-3 text-[11px] text-void-fg-4 truncate' title={route}>{route}</span>}
+						{step && <span className='pl-3 text-[11px] text-void-fg-4 truncate'>{step}</span>}
+					</button>
+				})}
+			</div>
+		)}
+	</>
 }
 
 const ChatRoleDropdown = ({ className }: { className: string }) => {

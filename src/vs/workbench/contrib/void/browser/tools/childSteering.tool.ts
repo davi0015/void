@@ -99,7 +99,7 @@ export const listChildrenToolCore: ToolDefinitionCore<'list_children'> = {
 
 Use this when you need a handle you no longer have: a long conversation can be summarised, and a summary does not carry the ids from earlier tool results. Nothing is lost — the children are still there, and this reads them back from where they are recorded.
 
-It takes no arguments and does not wait for anything. Each entry gives the \`child_thread_id\` to pass to \`send_message\`, the alias you coined, whether it is still working, and whether its last run finished (\`done\`) or stopped for a reason worth reading. For a running child it also says what it is doing now — \`now: run_command — npm test (12s)\` — so a child on the wrong path can be redirected instead of waited on; \`model:\` names the model its last run used.`,
+It takes no arguments and does not wait for anything. Each entry gives the \`child_thread_id\` to pass to \`send_message\`, the alias you coined, whether it is still working, and whether its last run finished (\`done\`) or stopped for a reason worth reading. For a running child it also says what it is doing now — \`now: run_command — npm test (12s)\` — so a child on the wrong path can be redirected instead of waited on; \`model:\` names the model its last run used, and the reasoning level when one was set.`,
 	params: {
 		include_archived: { description: 'Also list subagents you have archived. Omitted or false lists only the ones still on the board.' },
 	},
@@ -146,7 +146,8 @@ It takes no arguments and does not wait for anything. Each entry gives the \`chi
 							: 'parked on a background tool'} (${Math.round(child.current.elapsedMs / 100) / 10}s)`
 				: ''
 			const model = child.lastRunModel ? `\n  model: ${child.lastRunModel}` : ''
-			return `- ${child.alias ?? '(unnamed)'} — ${state} — ${child.childThreadId}\n  task: ${shortTask}${model}${step}`
+			const reasoning = child.lastRunReasoningEffort ? `\n  reasoning: ${child.lastRunReasoningEffort}` : ''
+			return `- ${child.alias ?? '(unnamed)'} — ${state} — ${child.childThreadId}\n  task: ${shortTask}${model}${reasoning}${step}`
 		})
 		return `Subagents of this thread (${result.children.length}):\n${lines.join('\n')}`
 	},

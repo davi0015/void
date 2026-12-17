@@ -872,6 +872,12 @@ export interface IChatThreadService {
 	/** Hide a settled child from `list_children`; refuses a running one. */
 	archiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archivedAt: number }
 
+	/** Bring an archived child back to the visible listing; anything else is a no-op. */
+	unarchiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archived: false }
+
+	/** Permanently remove a settled child and its thread. Refuses a running or parked one. */
+	deleteSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, deleted: true }
+
 	/** Arm a wake rule; it starts a turn by itself when the watched children settle. */
 	addWakeRule(request: AddWakeRuleRequest): WakeRuleView
 
@@ -4153,6 +4159,14 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	private readonly _runningChildIds = new Set<string>()
 
 	/**
+	 * When each running child's current run began, for the status timer. This is the
+	 * run's age, not the current step's: the step clock is reset at every model/tool
+	 * boundary by _setStreamState, and a status timer that resets on every step is useless
+	 * for telling the user how long the work has actually been going.
+	 */
+	private readonly _childRunStartedAtOfThreadId = new Map<string, number>()
+
+	/**
 	 * Children whose settled report a collect has already returned.
 	 *
 	 * Only feeds the volatile line (`(report collected)`), so a manager that has read a
@@ -4226,6 +4240,44 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._storeThread(child.id, updated)
 		this._setState({ allThreads: { ...this.state.allThreads, [child.id]: updated } })
 		return { childThreadId: child.id, archivedAt }
+	}
+
+	unarchiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archived: false } {
+		const child = this._childOf(request.parentThreadId, request)
+		if (child.archivedAt === undefined) return { childThreadId: child.id, archived: false }
+		const updated: ThreadType = { ...child }
+		delete updated.archivedAt
+		this._storeThread(child.id, updated)
+		this._setState({ allThreads: { ...this.state.allThreads, [child.id]: updated } })
+		return { childThreadId: child.id, archived: false }
+	}
+
+	deleteSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, deleted: true } {
+		const child = this._childOf(request.parentThreadId, request)
+		const who = child.alias ?? child.id
+		// A child still working, or parked on an approval, must be settled before it can be
+		// deleted: a stream that outlives its thread is exactly the leak this refuses.
+		if (this._statusOfChild(child) === 'running' || this.streamState[child.id]?.isRunning !== undefined) {
+			throw new Error(`"${who}" is still running or waiting for approval, so it cannot be deleted. Cancel it with cancel_subagent first, then delete it.`)
+		}
+		// A deleted child can neither satisfy a wake rule nor appear in a report batch
+		// already waiting to be delivered.
+		this._expireWakesForChild(request.parentThreadId, child.id)
+		const pending = this._pendingWakesOfThreadId.get(request.parentThreadId)
+		if (pending) {
+			const kept = pending
+				.map(entry => ({ ...entry, children: entry.children.filter(c => c.childThreadId !== child.id) }))
+				.filter(entry => entry.children.length > 0)
+			if (kept.length === 0) this._pendingWakesOfThreadId.delete(request.parentThreadId)
+			else this._pendingWakesOfThreadId.set(request.parentThreadId, kept)
+		}
+		this._collectedChildIds.delete(child.id)
+		this._sessionChildIds.delete(child.id)
+		this._cancelledChildIds.delete(child.id)
+		this._runningChildIds.delete(child.id)
+		if (this.state.currentThreadId === child.id) void this.switchToThread(request.parentThreadId)
+		this.deleteThread(child.id)
+		return { childThreadId: child.id, deleted: true }
 	}
 
 	cancelSubagent(request: CancelSubagentRequest): { childThreadId: string, status: SubagentStatus } {
@@ -4380,10 +4432,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			this._removeWakeRule(parentThreadId, rule.wakeId)
 			entries.push({ wakeId: rule.wakeId, mode: rule.mode, attach: rule.attach, deadline: fired.deadline, children: view.watching })
 		}
-		// Whatever the rules did, a report the manager has not seen must not sit. If every
-		// child this thread started has settled and any of them is still uncollected, this
-		// turn carries them — part of the same turn when a rule fired, never a second one.
-		// That is what makes a spawn-and-stop fan-out finish without the user poking it.
+		// Whatever the rules did, a report the manager has not seen must not sit. A failed
+		// child reports as soon as it settles, even while its siblings are still running:
+		// holding an error until the whole fan-out finishes turns one failure into a silent
+		// stall, and the manager may need to cancel or reroute work that is still going.
+		// Other outcomes still wait until every child this thread started has settled, so a
+		// spawn-and-stop fan-out is one decision point and no child is reported piecemeal.
 		const uncollected = this._childrenOf(parentThreadId)
 			.filter(child => child.archivedAt === undefined)
 			.filter(child => this._sessionChildIds.has(child.id))
@@ -4394,8 +4448,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				status: this._statusOfChild(child),
 				summary: this._collectedOf(child.id).summary,
 			}))
-		if (uncollected.length > 0 && uncollected.every(child => child.status !== 'running')) {
-			entries.push({ wakeId: 'auto', mode: 'all', attach: 'reports', deadline: false, children: uncollected })
+		const settled = uncollected.filter(child => child.status !== 'running')
+		const hasError = settled.some(child => child.status === 'error')
+		if (settled.length > 0 && (hasError || settled.length === uncollected.length)) {
+			entries.push({ wakeId: 'auto', mode: 'all', attach: 'reports', deadline: false, children: settled })
 		}
 		if (entries.length === 0) return
 		// The rules that fired are gone, so the thread is no longer on standby.
@@ -4557,6 +4613,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// working" and sends a manager back to collect for something that will never
 			// arrive.
 			const status = this._statusOfChild(child)
+			const runStartedAt = this._childRunStartedAtOfThreadId.get(child.id)
 			return {
 				archived: child.archivedAt !== undefined,
 				childThreadId: child.id,
@@ -4568,6 +4625,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// fact, two readers, and neither has to poll to get it.
 				current: childCurrentStepOf(this.streamState[child.id], this._stepStartedAtOfThreadId.get(child.id)),
 				lastRunModel: child.lastRunModel ?? null,
+				lastRunReasoningEffort: child.modelSelectionOptionsOverride?.reasoningEffort ?? null,
+				runElapsedMs: status === 'running' && runStartedAt !== undefined ? Math.max(0, Date.now() - runStartedAt) : null,
 			}
 		})
 	}
@@ -4636,6 +4695,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Recorded before the first await, so a collect dispatched in the same tick as the
 		// spawn sees `running` rather than a child with no run at all.
 		this._runningChildIds.add(childThreadId)
+		this._childRunStartedAtOfThreadId.set(childThreadId, Date.now())
 		this._sessionChildIds.add(childThreadId)
 		this._collectedChildIds.delete(childThreadId)
 		const runSelection = this._threadModelSelection(childThreadId)
@@ -4647,6 +4707,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// being "in flight" so the child's final state write observes the settled
 			// status. Kept as the safety net for a throw before an outcome was recorded.
 			this._runningChildIds.delete(childThreadId)
+			this._childRunStartedAtOfThreadId.delete(childThreadId)
 		}
 	}
 
@@ -4835,6 +4896,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// parent row) must see the settled status, or it would keep reporting the child
 		// as running until some later, unrelated event happened to re-render it.
 		this._runningChildIds.delete(childThreadId)
+		this._childRunStartedAtOfThreadId.delete(childThreadId)
 
 		// What the child said it wanted to convey, or its whole final message when it did not
 		// use the format. `reportedSummaryOf` is the contract: a `<report>` block is passed on
@@ -6977,6 +7039,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Clean up stream state and throttle scheduler to prevent memory leaks
 		delete this.streamState[threadId]
 		this._stepStartedAtOfThreadId.delete(threadId)
+		this._childRunStartedAtOfThreadId.delete(threadId)
 		this._pendingWakesOfThreadId.delete(threadId)
 		this._startingNextTurnOfThreadId.delete(threadId)
 		this._standbyNotifiedThreadIds.delete(threadId)
@@ -8040,6 +8103,14 @@ class DelegationService implements IDelegationService {
 
 	archiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archivedAt: number } {
 		return this._chatThreadService.archiveSubagent(request)
+	}
+
+	unarchiveSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, archived: false } {
+		return this._chatThreadService.unarchiveSubagent(request)
+	}
+
+	deleteSubagent(request: { parentThreadId: string, childThreadId?: string, alias?: string }): { childThreadId: string, deleted: true } {
+		return this._chatThreadService.deleteSubagent(request)
 	}
 
 	interruptSubagent(childThreadId: string): void {

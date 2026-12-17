@@ -63,6 +63,9 @@ export const approvalTypeOfBuiltinToolName: Partial<{ [T in BuiltinToolName]?: '
 	// which is a property of the tool, not of approval.
 	'write_scratch': 'edits',
 	'delete_scratch': 'delete',
+	// Deleting a subagent removes a whole conversation and cannot be undone. It is the
+	// one delegation tool that is approval-gated; the others start, steer or join work.
+	'delete_subagent': 'delete',
 	'run_command': 'terminal',
 	'run_persistent_command': 'terminal',
 	'open_persistent_terminal': 'terminal',
@@ -78,11 +81,13 @@ export const toolApprovalTypes = new Set<ToolApprovalType>([
 	'MCP tools',
 ])
 
-// Tools that hand work to a child agent. They sit on the top rung below, and that is
-// not a consequence of the approval table above: delegation needs no approval, so
-// graded by approval alone it would land with the read-only tools and let a `gather`
-// investigation spawn a child that can write. What separates them is what they *do*.
-export const delegationToolNames = new Set<BuiltinToolName>(['run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent', 'archive_subagent', 'wake', 'list_wakes', 'cancel_wake'])
+// Tools that manage child agents. They sit on the top rung below, and that is not a
+// consequence of the approval table above: starting, continuing, joining or hiding a
+// child needs no approval, so graded by approval alone it would land with the read-only
+// tools and let a `gather` investigation spawn a child that can write. What separates
+// them is what they *do*. Deleting a child is also approval-gated, but stays on this
+// rung because it acts on a child rather than on the workspace.
+export const delegationToolNames = new Set<BuiltinToolName>(['run_subagent', 'send_message', 'list_children', 'collect_subagent', 'cancel_subagent', 'archive_subagent', 'unarchive_subagent', 'delete_subagent', 'wake', 'list_wakes', 'cancel_wake'])
 
 
 // ===== Rungs: which tools a mode is offered =====
@@ -118,6 +123,7 @@ export const levelOfBuiltinToolName: { [T in BuiltinToolName]: ToolLevel } = {
 	'run_command': 2, 'run_persistent_command': 2, 'open_persistent_terminal': 2, 'kill_persistent_terminal': 2,
 	// --- 3: starts or steers another agent ---
 	'run_subagent': 3, 'send_message': 3, 'list_children': 3, 'collect_subagent': 3, 'cancel_subagent': 3, 'archive_subagent': 3,
+	'unarchive_subagent': 3, 'delete_subagent': 3,
 	// Wakes are delegation observed later rather than a new kind of effect: arming one
 	// starts nothing, and the turn it starts is gated like any other turn.
 	'wake': 3, 'list_wakes': 3, 'cancel_wake': 3,
@@ -304,6 +310,8 @@ export type BuiltinToolCallParams = {
 	// The escape. Same addressing as send_message, scoped to the caller's own children.
 	'cancel_subagent': { childThreadId: string | null, alias: string | null },
 	'archive_subagent': { childThreadId: string | null, alias: string | null },
+	'unarchive_subagent': { childThreadId: string | null, alias: string | null },
+	'delete_subagent': { childThreadId: string | null, alias: string | null },
 }
 
 // One child as collect_subagent reports it. 'status' widens SubagentStatus with
@@ -366,6 +374,8 @@ export type BuiltinToolResultType = {
 	'cancel_wake': { wakeId: string, cancelled: true },
 	'cancel_subagent': { childThreadId: string, status: SubagentStatus },
 	'archive_subagent': { childThreadId: string, archivedAt: number },
+	'unarchive_subagent': { childThreadId: string, archived: false },
+	'delete_subagent': { childThreadId: string, deleted: true },
 }
 
 

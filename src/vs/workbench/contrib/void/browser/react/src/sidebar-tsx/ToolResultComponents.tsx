@@ -16,6 +16,7 @@ import { ChatMessage, ToolMessage } from '../../../../common/chatThreadServiceTy
 import type { CollectedSubagent } from '../../../../common/toolsServiceTypes.js'
 import { approvalIsWorkspaceScoped, approvalTypeOfBuiltinToolName, BuiltinToolCallParams, BuiltinToolName, effectiveAutoApproveMode, LintErrorItem, ToolCallParams, ToolName } from '../../../../common/toolsServiceTypes.js';
 import { Edit } from '../../../../common/editCodeServiceTypes.js';
+import { formatRunElapsedOf } from '../../../../common/childThreadLinkage.js';
 
 import type { WakeRuleView } from '../../../../common/wakeRules.js';
 import { builtinToolNames, isABuiltinToolName, MAX_FILE_CHARS_PAGE, DEFAULT_TERMINAL_TIMEOUT_SECONDS, MAX_TERMINAL_TIMEOUT_SECONDS } from '../../../../common/prompt/prompts.js';
@@ -168,9 +169,9 @@ export const ToolHeaderWrapper = ({
 						{status && (
 	<span
 		data-void-subagent-status={status.label}
-		className={`flex items-center gap-1 text-xs ${status.tone === 'running' ? 'text-void-fg-4' : status.tone === 'done' ? 'text-green-500' : 'text-void-warning'}`}
+		className={`flex items-center gap-1 text-xs ${status.tone === 'running' ? 'text-void-fg-4' : status.tone === 'done' ? 'text-green-500' : status.tone === 'error' ? 'text-red-500' : 'text-void-warning'}`}
 	>
-		<span className={`size-1.5 rounded-full ${status.tone === 'running' ? 'bg-blue-500 animate-pulse' : status.tone === 'done' ? 'bg-green-500' : 'bg-yellow-500'}`} />
+		<span className={`size-1.5 rounded-full ${status.tone === 'running' ? 'bg-blue-500 animate-pulse' : status.tone === 'done' ? 'bg-green-500' : status.tone === 'error' ? 'bg-red-500' : 'bg-yellow-500'}`} />
 		{status.label}
 	</span>
 )}
@@ -622,6 +623,16 @@ const toolNameToDesc = (toolName: BuiltinToolName, _toolParams: BuiltinToolCallP
 		},
 		'archive_subagent': () => {
 			const toolParams = _toolParams as BuiltinToolCallParams['archive_subagent']
+			const who = toolParams.alias ? '"' + toolParams.alias + '"' : (toolParams.childThreadId ?? '')
+			return { desc1: who }
+		},
+		'unarchive_subagent': () => {
+			const toolParams = _toolParams as BuiltinToolCallParams['unarchive_subagent']
+			const who = toolParams.alias ? '"' + toolParams.alias + '"' : (toolParams.childThreadId ?? '')
+			return { desc1: who }
+		},
+		'delete_subagent': () => {
+			const toolParams = _toolParams as BuiltinToolCallParams['delete_subagent']
 			const who = toolParams.alias ? '"' + toolParams.alias + '"' : (toolParams.childThreadId ?? '')
 			return { desc1: who }
 		},
@@ -1142,11 +1153,11 @@ export type ResultWrapper<T extends ToolName> = (props: WrapperProps<T>) => Reac
  * previous turn's `resultStatus` until the new run ends, so that field alone would
  * report `done` (or an older error) for the whole of the follow-up.
  */
-const subagentStatusOf = (child: { running: boolean, resultStatus?: string } | undefined): { label: string, tone: 'running' | 'done' | 'warn' } | undefined => {
+const subagentStatusOf = (child: { running: boolean, resultStatus?: string } | undefined): { label: string, tone: 'running' | 'done' | 'error' | 'warn' } | undefined => {
 	if (!child) return undefined
 	if (child.running) return { label: 'running', tone: 'running' }
 	if (!child.resultStatus) return undefined
-	return { label: child.resultStatus, tone: child.resultStatus === 'done' ? 'done' : 'warn' }
+	return { label: child.resultStatus, tone: child.resultStatus === 'done' ? 'done' : child.resultStatus === 'error' ? 'error' : 'warn' }
 }
 
 /**
@@ -2147,6 +2158,34 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 			return <ToolHeaderWrapper title={title} desc1={desc1} desc1Info={desc1Info} isError={isError} icon={null} isRejected={isRejected} />
 		},
 	},
+	'unarchive_subagent': {
+		resultWrapper: ({ toolMessage }) => {
+			const accessor = useAccessor()
+			const { desc1, desc1Info } = toolNameToDesc(toolMessage.name, toolMessage.params, accessor)
+			const title = getTitle(toolMessage)
+			const isError = toolMessage.type === 'tool_error'
+			const isRejected = toolMessage.type === 'rejected'
+			return <ToolHeaderWrapper title={title} desc1={desc1} desc1Info={desc1Info} isError={isError} icon={null} isRejected={isRejected} />
+		},
+	},
+	'delete_subagent': {
+		resultWrapper: ({ toolMessage }) => {
+			const accessor = useAccessor()
+			const { desc1, desc1Info } = toolNameToDesc(toolMessage.name, toolMessage.params, accessor)
+			const title = getTitle(toolMessage)
+			const isError = toolMessage.type === 'tool_error'
+			const isRejected = toolMessage.type === 'rejected'
+			const componentParams: ToolHeaderParams = { title, desc1, desc1Info, isError, icon: null, isRejected }
+			if (toolMessage.type === 'tool_request') {
+				// The approval buttons are rendered underneath this row by SidebarChat, so
+				// the warning has to be part of the row the user reads before clicking Allow.
+				componentParams.bottomChildren = <div data-void-delete-subagent-warning className='mt-1 px-2 py-1 text-xs text-void-warning border-l-2 border-void-warning bg-void-bg-3'>
+					Permanently deletes this subagent's thread, transcript and report. Files it changed stay on disk.
+				</div>
+			}
+			return <ToolHeaderWrapper {...componentParams} />
+		},
+	},
 	'cancel_subagent': {
 		resultWrapper: ({ toolMessage }) => {
 			const accessor = useAccessor()
@@ -2278,7 +2317,9 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 								    how it ended, in that order — not the raw id, which is for
 								    `send_message`. */}
 								<span className='text-void-fg-4'>
-									{child.running ? 'running' : (child.resultStatus ?? 'not run')}
+									{child.running && child.runElapsedMs !== null
+										? `running · ${formatRunElapsedOf(child.runElapsedMs)}`
+										: child.running ? 'running' : (child.resultStatus ?? 'not run')}
 								</span>
 								{/* What it is doing right now is the row's point while it runs: "running"
 								    alone cannot be acted on. */}
@@ -2289,7 +2330,6 @@ export const builtinToolNameToComponent: { [T in BuiltinToolName]: { resultWrapp
 											: child.current.phase === 'model' ? 'waiting on the model'
 												: child.current.phase === 'approval' ? 'waiting for permission'
 													: 'parked on a background tool'}
-										{' '}({Math.round(child.current.elapsedMs / 1000)}s)
 									</span>
 								)}
 								<span className='text-void-fg-4 truncate'>{child.task.replace(/\s+/g, ' ').slice(0, 90)}</span>
