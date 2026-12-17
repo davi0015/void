@@ -14,6 +14,7 @@ import { Emitter, Event } from '../../../../base/common/event.js';
 import { ILLMMessageService } from '../common/sendLLMMessageService.js';
 import { builtinToolNames, chat_userMessageContent, isABuiltinToolName, visionHelper_systemMessage, visionHelper_userMessage, type VolatileSubagent } from '../common/prompt/prompts.js';
 import { getModelCapabilities } from '../common/modelCapabilities.js';
+import type { ImageMimeType } from '../common/imageFileTypes.js';
 import { CompactionPlan, planCompaction, RETENTION_MIN_CHARS, RETENTION_RATIO } from '../common/compactionBoundary.js';
 import { AUTO_COMPACT_PERCENT, AUTO_COMPACT_PROTECT_TURNS, liveViewChars, shouldCompactProactively, usedTokensForTrigger } from '../common/compactionTrigger.js';
 import { isContextOverflowError } from '../common/contextOverflow.js';
@@ -764,6 +765,13 @@ export interface IChatThreadService {
 	 * visible chat's setting.
 	 */
 	getModelSelectionForThread(threadId: string | undefined): ModelSelection | null;
+	/**
+	 * Describe an image file for an agent tool. Uses the thread's own model when it
+	 * sees images; otherwise the configured Vision Helper describes it. The agent gets
+	 * text, not image bytes, so the tool works for every provider and for models with
+	 * no vision channel.
+	 */
+	describeImageForAgent(request: { threadId: string, fileName: string, mimeType: ImageMimeType, bytes: Uint8Array, question?: string }): Promise<string>;
 	/**
 	 * A model picked in the visible chat. It is written to the thread that made the
 	 * pick, and to the setting as the default for a new chat.
@@ -6153,38 +6161,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 					const content = await this._fileService.readFile(s.uri)
 					bytes = content.value.buffer
 				}
-				let binary = ''
-				for (let bi = 0; bi < bytes.length; bi++) binary += String.fromCharCode(bytes[bi])
-				const base64 = btoa(binary)
-
-				const helperSelectionOptions = this._settingsService.state.optionsOfModelSelection['VisionHelper']?.[helperModelSelection.providerName]?.[helperModelSelection.modelName]
-				const { overridesOfModel } = this._settingsService.state
-
-				const simpleMessages = [
-					{ role: 'user' as const, content: visionHelper_userMessage(s.fileName, userMessage), images: [{ base64, mimeType: s.mimeType }] },
-				]
-				const { messages, separateSystemMessage } = this._convertToLLMMessagesService.prepareLLMSimpleMessages({
-					simpleMessages,
-					systemMessage: visionHelper_systemMessage,
+				const description = await this._describeImageBytes({
+					fileName: s.fileName,
+					mimeType: s.mimeType,
+					bytes,
+					question: userMessage,
 					modelSelection: helperModelSelection,
 					featureName: 'VisionHelper',
-				})
-
-				const description = await new Promise<string>((resolve, reject) => {
-					this._llmMessageService.sendLLMMessage({
-						messagesType: 'chatMessages',
-						messages,
-						separateSystemMessage,
-						chatMode: null,
-						modelSelection: helperModelSelection,
-						modelSelectionOptions: helperSelectionOptions,
-						overridesOfModel,
-						onText: () => { },
-						onFinalMessage: ({ fullText }) => { resolve(fullText) },
-						onError: (err) => { reject(new Error(err.message)) },
-						onAbort: () => { resolve('[Image description aborted]') },
-						logging: { loggingName: 'VisionHelper - Image Description' },
-					})
 				})
 				const descBlock = `[Image: ${s.fileName}]\n--- start description ---\n${description.trim()}\n--- end description ---`
 				s.cachedDescription = descBlock
@@ -6196,6 +6179,54 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			}
 		}
 		return descriptions.join('\n\n')
+	}
+
+	/**
+	 * One image through a vision-capable model. Shared by the paste path's helper and by
+	 * the read_image tool: both need the same system prompt, model options and abort
+	 * behaviour, and a second copy would be the one that drifted.
+	 */
+	private async _describeImageBytes({ fileName, mimeType, bytes, question, modelSelection, featureName }: {
+		fileName: string,
+		mimeType: ImageMimeType,
+		bytes: Uint8Array,
+		question?: string,
+		modelSelection: ModelSelection,
+		featureName: FeatureName,
+	}): Promise<string> {
+		let binary = ''
+		for (let bi = 0; bi < bytes.length; bi++) binary += String.fromCharCode(bytes[bi])
+		const base64 = btoa(binary)
+
+		const modelSelectionOptions = this._settingsService.state.optionsOfModelSelection[featureName]?.[modelSelection.providerName]?.[modelSelection.modelName]
+		const { overridesOfModel } = this._settingsService.state
+
+		const simpleMessages = [
+			{ role: 'user' as const, content: visionHelper_userMessage(fileName, question), images: [{ base64, mimeType }] },
+		]
+		const { messages, separateSystemMessage } = this._convertToLLMMessagesService.prepareLLMSimpleMessages({
+			simpleMessages,
+			systemMessage: visionHelper_systemMessage,
+			modelSelection,
+			featureName,
+		})
+
+		return await new Promise<string>((resolve, reject) => {
+			this._llmMessageService.sendLLMMessage({
+				messagesType: 'chatMessages',
+				messages,
+				separateSystemMessage,
+				chatMode: null,
+				modelSelection,
+				modelSelectionOptions,
+				overridesOfModel,
+				onText: () => { },
+				onFinalMessage: ({ fullText }) => { resolve(fullText) },
+				onError: (err) => { reject(new Error(err.message)) },
+				onAbort: () => { resolve('[Image description aborted]') },
+				logging: { loggingName: 'VisionHelper - Image Description' },
+			})
+		})
 	}
 
 	async addUserMessageAndStreamResponse({ userMessage, _chatSelections, threadId, _pendingImageBytes, modelSelectionOptionsOverride }: { userMessage: string, _chatSelections?: StagingSelectionItem[], threadId: string, _pendingImageBytes?: Map<string, Uint8Array>, modelSelectionOptionsOverride?: ModelSelectionOptions }) {
@@ -6692,6 +6723,24 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	// compaction path use, so the three cannot disagree.
 	getModelSelectionForThread(threadId: string | undefined): ModelSelection | null {
 		return this._threadModelSelection(threadId)
+	}
+
+	async describeImageForAgent({ threadId, fileName, mimeType, bytes, question }: { threadId: string, fileName: string, mimeType: ImageMimeType, bytes: Uint8Array, question?: string }): Promise<string> {
+		const primary = this._threadModelSelection(threadId)
+		if (!primary) {
+			throw new Error('No model is selected for this thread, so the image cannot be read. Select a vision-capable Chat model, or configure a Vision Helper model in Settings.')
+		}
+		const { overridesOfModel } = this._settingsService.state
+		const primarySeesImages = getModelCapabilities(primary.providerName, primary.modelName, overridesOfModel).supportsVision === true
+		const helperModelSelection = primarySeesImages ? primary : this._settingsService.state.modelSelectionOfFeature['VisionHelper']
+		if (!helperModelSelection) {
+			throw new Error(`The current Chat model (${primary.providerName}/${primary.modelName}) cannot see images, and no Vision Helper model is configured. Select a vision-capable Chat model, or choose a Vision Helper in Settings, then call read_image again.`)
+		}
+		return await this._describeImageBytes({
+			fileName, mimeType, bytes, question,
+			modelSelection: helperModelSelection,
+			featureName: primarySeesImages ? 'Chat' : 'VisionHelper',
+		})
 	}
 
 	// A pick made in the visible chat. It belongs to that thread; the setting follows

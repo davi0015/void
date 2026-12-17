@@ -7,6 +7,7 @@ import { cancelSubagentToolCore } from './cancelSubagent.tool.js'
 import { archiveSubagentToolCore, unarchiveSubagentToolCore } from './archiveSubagent.tool.js'
 import { deleteSubagentToolCore } from './deleteSubagent.tool.js'
 import { readFileToolCore } from './readFile.tool.js'
+import { readImageToolCore } from './readImage.tool.js'
 import { lsDirToolCore } from './lsDir.tool.js'
 import { getDirTreeToolCore } from './getDirTree.tool.js'
 import { searchPathnamesOnlyToolCore } from './searchPathnamesOnly.tool.js'
@@ -38,6 +39,7 @@ import { cancelWakeToolCore, listWakesToolCore, wakeToolCore } from './wake.tool
 
 export const toolDefinitionOfToolName: Partial<{ [T in BuiltinToolName]: ToolDefinitionCore<T> }> = {
 	read_file: readFileToolCore,
+	read_image: readImageToolCore,
 	ls_dir: lsDirToolCore,
 	get_dir_tree: getDirTreeToolCore,
 	search_pathnames_only: searchPathnamesOnlyToolCore,

@@ -163,7 +163,7 @@ export type SnakeCaseKeys<T extends Record<string, any>> = {
 
 
 export const builtinToolNames: BuiltinToolName[] = [
-	'read_file', 'ls_dir', 'get_dir_tree',
+	'read_file', 'read_image', 'ls_dir', 'get_dir_tree',
 	'search_pathnames_only', 'search_for_files', 'search_in_file',
 	'go_to_definition', 'go_to_usages', 'read_lint_errors',
 	'create_file_or_folder', 'delete_file_or_folder', 'rename_file_or_folder',
@@ -416,7 +416,7 @@ You will be given instructions from the user, and may also receive a list of fil
 		// eval; Gemma's persistent `find`-fallback after C1-only change). Rules
 		// that appear in tool descriptions AND importantDetails get followed
 		// more reliably than rules that appear in one surface only.
-		details.push(`For file and directory operations, always use the dedicated tool — never shell out via \`run_command\`: use \`read_file\` (not \`cat\`), \`ls_dir\` or \`get_dir_tree\` (not \`ls\` / \`tree\`), \`search_pathnames_only\` (not \`find\`), \`search_in_file\` or \`search_for_files\` (not \`grep\`), and \`edit_file\` or \`rewrite_file\` (not \`sed\` / \`echo >\`). When searching code: use \`go_to_definition\`/\`go_to_usages\` for named symbols, \`search_in_file\`/\`search_for_files\` for exact strings, and \`semantic_search\` for conceptual/intent queries where there's no exact string to match. Pick the right tool upfront — don't cascade through multiple search tools for the same query. \`run_command\` is for things the dedicated tools don't do — installing packages, running tests, git operations, build commands.`)
+		details.push(`For file and directory operations, always use the dedicated tool — never shell out via \`run_command\`: use \`read_file\` (not \`cat\`; use \`read_image\` for raster images instead of asking the user to paste them), \`ls_dir\` or \`get_dir_tree\` (not \`ls\` / \`tree\`), \`search_pathnames_only\` (not \`find\`), \`search_in_file\` or \`search_for_files\` (not \`grep\`), and \`edit_file\` or \`rewrite_file\` (not \`sed\` / \`echo >\`). When searching code: use \`go_to_definition\`/\`go_to_usages\` for named symbols, \`search_in_file\`/\`search_for_files\` for exact strings, and \`semantic_search\` for conceptual/intent queries where there's no exact string to match. Pick the right tool upfront — don't cascade through multiple search tools for the same query. \`run_command\` is for things the dedicated tools don't do — installing packages, running tests, git operations, build commands.`)
 
 		// Scratch files are the one kind of file that exists only to answer a
 		// question mid-task. They must not become project changes: a change is
