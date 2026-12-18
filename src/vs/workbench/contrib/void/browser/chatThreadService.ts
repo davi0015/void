@@ -6484,101 +6484,96 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		if (codespanType === 'function-or-class') {
 
 			// Only files whose model is already loaded. getModelSafe initializes a
-			// model from disk, and this loop ran over every file the conversation has
-			// ever touched, once per codespan: each initialization is a TextModel
-			// reference held for the session and a FileEditorInput2 behind it, which
-			// registers a listener on FilesConfigurationService.onDidChangeReadonly.
-			// Measured on a thread that reviewed a diff set: 1445 FileEditorInput2
-			// listeners of 1837 total, with the workspace listener-leak detector
-			// firing, and one failed read per path that does not exist (/tmp/x.diff).
-			// A codespan is a link into code the conversation has already opened;
-			// opening the rest of the repository to look for it is the wrong trade.
-			// The slice bounds the walk for a long conversation.
+			// model from disk, and this loop runs over every file the conversation has
+			// ever touched, once per codespan: loading such paths, including ones that
+			// do not exist (/tmp/x.diff), and holding a TextModel reference for the
+			// session. (The FileEditorInput2 listeners that #205 attributed to this
+			// loop belong to open editor tabs, not to models.) Resolution is a read, so
+			// it neither initializes a model nor releases a reference it did not
+			// acquire. A codespan is a link into code the conversation has already
+			// opened; opening the rest of the repository to look for it is the wrong
+			// trade. The slice bounds the walk for a long conversation.
 			for (const uri of prevUris.slice(0, 24)) {
 				const { model } = this._voidModelService.getModel(uri)
-				try {
-					if (!model) continue
+				if (!model) continue
 
-					const matches = model.findMatches(
-						target,
-						false, // searchOnlyEditableRange
-						false, // isRegex
-						true,  // matchCase
-						null, //' ',   // wordSeparators
-						true   // captureMatches
-					);
+				const matches = model.findMatches(
+					target,
+					false, // searchOnlyEditableRange
+					false, // isRegex
+					true,  // matchCase
+					null, //' ',   // wordSeparators
+					true   // captureMatches
+				);
 
-					const firstThree = matches.slice(0, 3);
+				const firstThree = matches.slice(0, 3);
 
-					// take first 3 occurences, attempt to goto definition on them
-					for (const match of firstThree) {
-						const position = new Position(match.range.startLineNumber, match.range.startColumn);
-						const definitionProviders = this._languageFeaturesService.definitionProvider.ordered(model);
+				// take first 3 occurences, attempt to goto definition on them
+				for (const match of firstThree) {
+					const position = new Position(match.range.startLineNumber, match.range.startColumn);
+					const definitionProviders = this._languageFeaturesService.definitionProvider.ordered(model);
 
-						for (const provider of definitionProviders) {
+					for (const provider of definitionProviders) {
 
-							const _definitions = await provider.provideDefinition(model, position, CancellationToken.None);
+						const _definitions = await provider.provideDefinition(model, position, CancellationToken.None);
 
-							if (!_definitions) continue;
+						if (!_definitions) continue;
 
-							const definitions = Array.isArray(_definitions) ? _definitions : [_definitions];
+						const definitions = Array.isArray(_definitions) ? _definitions : [_definitions];
 
-							for (const definition of definitions) {
+						for (const definition of definitions) {
 
-								return {
-									uri: definition.uri,
-									selection: {
-										startLineNumber: definition.range.startLineNumber,
-										startColumn: definition.range.startColumn,
-										endLineNumber: definition.range.endLineNumber,
-										endColumn: definition.range.endColumn,
-									},
-									displayText: _codespanStr,
-								};
+							return {
+								uri: definition.uri,
+								selection: {
+									startLineNumber: definition.range.startLineNumber,
+									startColumn: definition.range.startColumn,
+									endLineNumber: definition.range.endLineNumber,
+									endColumn: definition.range.endColumn,
+								},
+								displayText: _codespanStr,
+							};
 
-								// const defModelRef = await this._textModelService.createModelReference(definition.uri);
-								// const defModel = defModelRef.object.textEditorModel;
+							// const defModelRef = await this._textModelService.createModelReference(definition.uri);
+							// const defModel = defModelRef.object.textEditorModel;
 
-								// try {
-								// 	const symbolProviders = this._languageFeaturesService.documentSymbolProvider.ordered(defModel);
+							// try {
+							// 	const symbolProviders = this._languageFeaturesService.documentSymbolProvider.ordered(defModel);
 
-								// 	for (const symbolProvider of symbolProviders) {
-								// 		const symbols = await symbolProvider.provideDocumentSymbols(
-								// 			defModel,
-								// 			CancellationToken.None
-								// 		);
+							// 	for (const symbolProvider of symbolProviders) {
+							// 		const symbols = await symbolProvider.provideDocumentSymbols(
+							// 			defModel,
+							// 			CancellationToken.None
+							// 		);
 
-								// 		if (symbols) {
-								// 			const symbol = symbols.find(s => {
-								// 				const symbolRange = s.range;
-								// 				return symbolRange.startLineNumber <= definition.range.startLineNumber &&
-								// 					symbolRange.endLineNumber >= definition.range.endLineNumber &&
-								// 					(symbolRange.startLineNumber !== definition.range.startLineNumber || symbolRange.startColumn <= definition.range.startColumn) &&
-								// 					(symbolRange.endLineNumber !== definition.range.endLineNumber || symbolRange.endColumn >= definition.range.endColumn);
-								// 			});
+							// 		if (symbols) {
+							// 			const symbol = symbols.find(s => {
+							// 				const symbolRange = s.range;
+							// 				return symbolRange.startLineNumber <= definition.range.startLineNumber &&
+							// 					symbolRange.endLineNumber >= definition.range.endLineNumber &&
+							// 					(symbolRange.startLineNumber !== definition.range.startLineNumber || symbolRange.startColumn <= definition.range.startColumn) &&
+							// 					(symbolRange.endLineNumber !== definition.range.endLineNumber || symbolRange.endColumn >= definition.range.endColumn);
+							// 			});
 
-								// 			// if we got to a class/function get the full range and return
-								// 			if (symbol?.kind === SymbolKind.Function || symbol?.kind === SymbolKind.Method || symbol?.kind === SymbolKind.Class) {
-								// 				return {
-								// 					uri: definition.uri,
-								// 					selection: {
-								// 						startLineNumber: definition.range.startLineNumber,
-								// 						startColumn: definition.range.startColumn,
-								// 						endLineNumber: definition.range.endLineNumber,
-								// 						endColumn: definition.range.endColumn,
-								// 					}
-								// 				};
-								// 			}
-								// 		}
-								// 	}
-								// } finally {
-								// 	defModelRef.dispose();
-								// }
-							}
+							// 			// if we got to a class/function get the full range and return
+							// 			if (symbol?.kind === SymbolKind.Function || symbol?.kind === SymbolKind.Method || symbol?.kind === SymbolKind.Class) {
+							// 				return {
+							// 					uri: definition.uri,
+							// 					selection: {
+							// 						startLineNumber: definition.range.startLineNumber,
+							// 						startColumn: definition.range.startColumn,
+							// 						endLineNumber: definition.range.endLineNumber,
+							// 						endColumn: definition.range.endColumn,
+							// 					}
+							// 				};
+							// 			}
+							// 		}
+							// 	}
+							// } finally {
+							// 	defModelRef.dispose();
+							// }
 						}
 					}
-				} finally {
-					this._voidModelService.releaseModel(uri)
 				}
 			}
 
