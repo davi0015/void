@@ -55,15 +55,23 @@ describe('chat and tool file links', () => {
 			const page = s.page
 
 			// A fresh profile lays the onboarding page over the sidebar. Let real
-			// pointer clicks through it without unmounting React's node.
-			const neutralised = await page.evaluate(() => {
-				const layer = document.querySelector('.void-onboarding-container')
-				if (!layer) return false
-				for (const el of [layer, ...layer.querySelectorAll('*')]) {
-					if (el instanceof HTMLElement) el.style.pointerEvents = 'none'
+			// pointer clicks through it without unmounting React's node. Wait for
+			// the overlay: under a loaded runner it can mount a moment after launch.
+			const neutralised = await (async () => {
+				const deadline = Date.now() + 10000
+				for (;;) {
+					const state = await page.evaluate(() => {
+						const layer = document.querySelector('.void-onboarding-container')
+						if (!layer) return false
+						for (const el of [layer, ...layer.querySelectorAll('*')]) {
+							if (el instanceof HTMLElement) el.style.pointerEvents = 'none'
+						}
+						return true
+					})
+					if (state || Date.now() > deadline) return state
+					await h.sleep(100)
 				}
-				return true
-			})
+			})()
 			assert.equal(neutralised, true, 'fixture: the onboarding overlay was absent; link clicks could not reach the transcript')
 
 			await h.seedTestThread(page, 1, 1)
