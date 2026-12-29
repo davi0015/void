@@ -158,6 +158,10 @@ async function delegateFrom(page, { threadId, name = 'run_subagent', rawParams, 
 		const collectRow = delegating.messages.find(m => m.role === 'tool' && m.id === id + '-collect')
 		const collected = collectRow?.type === 'success' ? collectRow.result?.results?.[0] : undefined
 		const children = Object.values(svc.state.allThreads).filter(x => x !== undefined && x.parentThreadId === delegatingThreadId)
+		// A finished unviewed child is evicted from memory. This helper reports its transcript
+		// for assertions, so load the full log back through the same path opening it uses.
+		for (const c of children) await svc.ensureMessagesLoaded(c.id)
+		const childrenAfterLoad = Object.values(svc.state.allThreads).filter(x => x !== undefined && x.parentThreadId === delegatingThreadId)
 
 		return {
 			delegatingThreadId,
@@ -170,7 +174,7 @@ async function delegateFrom(page, { threadId, name = 'run_subagent', rawParams, 
 			delegatingMessages: delegating.messages.map(textOf).join('\n'),
 			// The rolled-up figure, which is what a user reads off the token ring.
 			delegatingTotalTokens: svc.cumulativeUsageThisThreadOfThreadId[delegatingThreadId]?.totalTokens ?? 0,
-			children: children.map(c => ({
+			children: childrenAfterLoad.map(c => ({
 				id: c.id,
 				alias: c.alias,
 				parentThreadId: c.parentThreadId,
@@ -569,8 +573,12 @@ describe('subagent delegation', () => {
 
 			const continued = (await childrenState(s.page, parent.id))[0]
 			assert.equal(continued.id, child.id, 'the message reached a different child')
-			const childThread = await s.page.evaluate((id) => {
-				const t = globalThis.__voidChatThreadService.state.allThreads[id]
+			const childThread = await s.page.evaluate(async (id) => {
+				const svc = globalThis.__voidChatThreadService
+				// The finished continuation was evicted as an unviewed child; read it
+				// back through the full-load path before inspecting the transcript.
+				await svc.ensureMessagesLoaded(id)
+				const t = svc.state.allThreads[id]
 				return {
 					roles: t.messages.map(m => m.role),
 					text: t.messages.map(m => m.displayContent ?? m.content ?? '').join('\n'),
