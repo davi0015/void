@@ -44,53 +44,55 @@ class MarkerCheckService extends Disposable implements IMarkerCheckService {
 					try {
 						// Get the text model for the file
 						const modelReference = await this._textModelService.createModelReference(error.resource);
-						const model = modelReference.object.textEditorModel;
+						try {
+							const model = modelReference.object.textEditorModel;
 
-						// Create a range from the marker
-						const range = new Range(
-							error.startLineNumber,
-							error.startColumn,
-							error.endLineNumber,
-							error.endColumn
-						);
+							// Create a range from the marker
+							const range = new Range(
+								error.startLineNumber,
+								error.startColumn,
+								error.endLineNumber,
+								error.endColumn
+							);
 
-						// Get code action providers for this model
-						const codeActionProvider = this._languageFeaturesService.codeActionProvider;
-						const providers = codeActionProvider.ordered(model);
+							// Get code action providers for this model
+							const codeActionProvider = this._languageFeaturesService.codeActionProvider;
+							const providers = codeActionProvider.ordered(model);
 
-						if (providers.length > 0) {
-							// Request code actions from each provider
-							for (const provider of providers) {
-								const context: CodeActionContext = {
-									trigger: CodeActionTriggerType.Invoke, // keeping 'trigger' since it works
-									only: 'quickfix'  // adding this to filter for quick fixes
-								};
+							if (providers.length > 0) {
+								// Request code actions from each provider
+								for (const provider of providers) {
+									const context: CodeActionContext = {
+										trigger: CodeActionTriggerType.Invoke, // keeping 'trigger' since it works
+										only: 'quickfix'  // adding this to filter for quick fixes
+									};
 
-								const actions = await provider.provideCodeActions(
-									model,
-									range,
-									context,
-									CancellationToken.None
-								);
+									const actions = await provider.provideCodeActions(
+										model,
+										range,
+										context,
+										CancellationToken.None
+									);
 
-								if (actions?.actions?.length) {
+									if (actions?.actions?.length) {
 
-									const quickFixes = actions.actions.filter(action => action.isPreferred);  // ! all quickFixes for the error
-									// const quickFixesForImports = actions.actions.filter(action => action.isPreferred && action.title.includes('import'));  // ! all possible imports
-									// quickFixesForImports
+										const quickFixes = actions.actions.filter(action => action.isPreferred);  // ! all quickFixes for the error
+										// const quickFixesForImports = actions.actions.filter(action => action.isPreferred && action.title.includes('import'));  // ! all possible imports
+										// quickFixesForImports
 
-									if (quickFixes.length > 0) {
-										console.log('Available Quick Fixes:');
-										quickFixes.forEach(action => {
-											console.log(`- ${action.title}`);
-										});
+										if (quickFixes.length > 0) {
+											console.log('Available Quick Fixes:');
+											quickFixes.forEach(action => {
+												console.log(`- ${action.title}`);
+											});
+										}
 									}
 								}
 							}
+						} finally {
+							// Dispose the model reference even when a provider throws.
+							modelReference.dispose();
 						}
-
-						// Dispose the model reference
-						modelReference.dispose();
 					} catch (e) {
 						console.error('Error getting quick fixes:', e);
 					}

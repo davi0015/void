@@ -45,6 +45,39 @@ export type ThreadStoreReadResult = {
 	text: string
 }
 
+export type ThreadStoreReadChunkParams = {
+	threadId: string
+	/**
+	 * Return only records whose message index is at least this. Defaults to 0.
+	 * Must stay the same for every chunk of one read.
+	 */
+	fromIndex?: number
+	/**
+	 * Opaque token returned by the previous chunk. Never interpreted by the renderer;
+	 * the channel encodes its snapshot and byte position in it.
+	 */
+	cursor?: string
+}
+
+export type ThreadStoreReadChunkResult = {
+	/** False when the thread has no log. A new thread has none until its first append. */
+	exists: boolean
+	/**
+	 * Raw record text for this chunk, always ending on a line boundary except when the
+	 * file itself ends without one. Parse it in the renderer, like `readAll` text.
+	 */
+	text: string
+	/** True once the snapshot taken at the first call has been consumed. */
+	done: boolean
+	/** Present while more of the snapshot remains. */
+	cursor?: string
+	/**
+	 * The file was replaced, truncated, or removed after the snapshot was taken. The
+	 * caller must discard what it collected and start again from no cursor.
+	 */
+	restart?: boolean
+}
+
 export type ThreadStoreWriteParams = {
 	threadId: string
 	/** The thread's messages, in order; replaces whatever the file held. */

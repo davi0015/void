@@ -2712,7 +2712,11 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 	// in `SidebarChat`. Computed here (rather than in `_ChatBubble`) to
 	// avoid one `useChatThreadsState` subscription per message.
 	const threadIsReadOnly = isThreadReadOnly(thread, currentWorkspaceUri)
-	const compactionBoundaryIdx = thread?.compactionBoundaryIdx
+	// The stored boundary is global; this component renders the resident window,
+	// which can start at a summary boundary while a full-history load is in flight.
+	const compactionBoundaryIdx = thread?.compactionBoundaryIdx === undefined
+		? undefined
+		: Math.max(0, thread.compactionBoundaryIdx - chatThreadsService.getMessageWindowStart(thread.id))
 
 	// Only subscribe to isRunning transitions here — the full stream state
 	// (displayContentSoFar, toolCallsSoFar, etc.) is subscribed inside
@@ -3711,10 +3715,11 @@ export const SidebarChat = () => {
 				const thread = chatThreadsService.getCurrentThread()
 				const boundaryIdx = thread?.compactionBoundaryIdx
 				if (thread && boundaryIdx !== undefined) {
+					const localBoundaryIdx = Math.max(0, boundaryIdx - chatThreadsService.getMessageWindowStart(thread.id))
 					setCompactResult({
-						keptMessages: thread.messages.length - boundaryIdx,
+						keptMessages: thread.messages.length - localBoundaryIdx,
 						droppedMessages: boundaryIdx,
-						keptTurns: thread.messages.slice(boundaryIdx).filter(m => m.role === 'user').length,
+						keptTurns: thread.messages.slice(localBoundaryIdx).filter(m => m.role === 'user').length,
 						savedTokens: thread.compactionSavedTokens ?? 0,
 					})
 				}
@@ -4294,7 +4299,10 @@ export const SidebarChat = () => {
 	const childThreadBanner = (currentThread?.parentThreadId && currentThread) ? (
 		<ChildThreadBanner
 			thread={currentThread}
-			parentLabel={threadLabelOf(chatThreadsState.allThreads[currentThread.parentThreadId])}
+			parentLabel={threadLabelOf(
+				chatThreadsState.allThreads[currentThread.parentThreadId],
+				chatThreadsService.getMessageWindowStart(currentThread.parentThreadId)
+			)}
 		/>
 	) : null
 

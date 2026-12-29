@@ -404,11 +404,12 @@ const PastThreadElement = ({ pastThread, idx, hoveredIdx, setHoveredIdx, isRunni
 	// already drifted: a rename, then a child's alias, then the first user message. With
 	// lazy loading an unopened thread has no messages in memory, which is why the
 	// ephemeral metadata title is the last fallback rather than the first.
-	const firstMsg = threadLabelOf(pastThread)
+	const windowStart = chatThreadsService.getMessageWindowStart(pastThread.id)
+	const firstMsg = threadLabelOf(pastThread, windowStart)
 
-	// With lazy loading, non-active threads have messages: []. Don't show
-	// a misleading "0" — hide the count until messages are loaded.
-	const numMessages = pastThread.messages.length > 0
+	// With lazy loading, non-active threads have messages: []. A suffix window is
+	// also not the whole thread, so both cases hide the count instead of lying.
+	const numMessages = pastThread.messages.length > 0 && windowStart === 0
 		? pastThread.messages.filter((msg) => msg.role === 'assistant' || msg.role === 'user').length
 		: null;
 
@@ -908,7 +909,7 @@ export const SidebarThreadTabs = React.memo(() => {
 					// One order of precedence for every surface that names a thread; see
 					// `threadLabelOf`. A rename wins, then a child's alias, then the first message.
 					const customTitle = t.customTitle?.trim()
-					const label = threadLabelOf(t)
+					const label = threadLabelOf(t, chatThreadsService.getMessageWindowStart(id))
 					const isEditingThis = editingThreadId === id
 
 					// Truncate the tooltip body. The visible tab label is already clipped
@@ -1225,10 +1226,7 @@ export const SidebarThreadTabs = React.memo(() => {
 			{dragSource ? (() => {
 				const t = allThreads[dragSource]
 				if (!t) return null
-				const customTitle = t.customTitle?.trim()
-				const firstUser = t.messages.find(m => m.role === 'user')
-				const firstMsgLabel = firstUser && firstUser.role === 'user' && firstUser.displayContent ? firstUser.displayContent : (t.title || 'New Chat')
-				const ghostLabel = customTitle || firstMsgLabel
+				const ghostLabel = threadLabelOf(t, chatThreadsService.getMessageWindowStart(t.id))
 				return (
 					<div
 						ref={ghostElRef}

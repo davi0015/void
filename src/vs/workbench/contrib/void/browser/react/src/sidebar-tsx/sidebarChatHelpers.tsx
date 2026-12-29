@@ -23,7 +23,7 @@ export const threadLabelOf = (thread: {
 	alias?: string,
 	title?: string,
 	messages?: readonly { role: string, displayContent?: string }[],
-} | undefined): string => {
+} | undefined, windowStart = 0): string => {
 	if (!thread) return 'New Chat'
 
 	const customTitle = thread.customTitle?.trim()
@@ -33,8 +33,12 @@ export const threadLabelOf = (thread: {
 	// fallbacks: a child's task is usually a paragraph, and a tab is ~110px wide.
 	if (thread.alias) return thread.alias
 
-	const firstUser = thread.messages?.find(m => m.role === 'user')
-	if (firstUser?.displayContent) return firstUser.displayContent
+	// A suffix window starts after the opening turn, so its first visible user
+	// message is not the thread's label. Keep the stored title in that case.
+	if (windowStart === 0) {
+		const firstUser = thread.messages?.find(m => m.role === 'user')
+		if (firstUser?.displayContent) return firstUser.displayContent
+	}
 
 	// Messages not loaded (lazy loading) — the ephemeral title is all there is.
 	return thread.title || 'New Chat'

@@ -81,6 +81,13 @@ suite('ThreadLog', () => {
 		assert.deepStrictEqual(foldRecords([rec(3, 'd')]).gapIndices, [0, 1, 2]);
 	});
 
+	test('a suffix fold does not report its absent prefix as a gap', () => {
+		const folded = foldRecords([rec(1, 'before-window'), rec(3, 'd'), rec(5, 'f')], 3);
+		assert.deepStrictEqual(folded.indices, [3, 5]);
+		assert.deepStrictEqual(folded.messages.map(m => m.content), ['d', 'f'], 'records below the window are excluded');
+		assert.deepStrictEqual(folded.gapIndices, [4], 'only the gap inside the requested window is reported');
+	});
+
 	test('a torn final line is dropped and named', () => {
 		const text = '{"i":0,"m":{"role":"user","content":"a"}}\n{"i":1,"m":{"role":"us';
 

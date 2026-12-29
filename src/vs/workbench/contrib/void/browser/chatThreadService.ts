@@ -63,8 +63,9 @@ import { RawMCPToolCall } from '../common/mcpServiceTypes.js';
 import { shouldAutoApprove } from '../common/terminalAutoApprove.js';
 import { IMainProcessService } from '../../../../platform/ipc/common/mainProcessService.js';
 import { IChannel } from '../../../../base/parts/ipc/common/ipc.js';
-import { decodeLogAsync, foldRecords, parseWithReviver, THREAD_STORE_FORMAT_LOG } from '../common/threadLog.js';
-import { THREAD_STORE_CHANNEL_NAME, ThreadStoreAppendParams, ThreadStoreReadResult, ThreadStoreTruncateParams, ThreadStoreWriteParams } from '../common/threadStoreTypes.js';
+import { decodeLogAsync, foldRecords, LogRecord, parseWithReviver, THREAD_STORE_FORMAT_LOG } from '../common/threadLog.js';
+import { THREAD_STORE_CHANNEL_NAME, ThreadStoreAppendParams, ThreadStoreReadChunkParams, ThreadStoreReadChunkResult, ThreadStoreTruncateParams, ThreadStoreWriteParams } from '../common/threadStoreTypes.js';
+import { mergeMessageWindows } from '../common/messageWindow.js';
 
 
 // related to retrying when LLM message has error
@@ -370,6 +371,12 @@ export type ThreadType = {
 	// separation is the point of delegating.
 	resultSummary?: string;
 	resultStatus?: SubagentStatus;
+	// Kept outside `messages` so a settled child can be evicted from memory without
+	// losing what it was asked to do or which files its completed writes changed.
+	// `initialTask` is the spawn instruction; `resultFilesTouched` is the accumulated
+	// write-tool result across runs.
+	initialTask?: string;
+	resultFilesTouched?: string[];
 
 	// The model this child's last run was sent with, `provider/model`. Written when the
 	// run starts rather than at spawn, because a child can be continued on a different
@@ -715,12 +722,18 @@ export interface IChatThreadService {
 	getCurrentThread(): ThreadType;
 
 	/**
-	 * A thread with its messages in hand, loading them if this session has not
-	 * opened it. Tools act on their executing thread, which is not necessarily
-	 * the visible one — and the visible one is the only thread guaranteed to be
-	 * loaded, because that is what opening it does.
+	 * A thread with its resident messages in hand. This starts a load only when the
+	 * thread has no resident window at all; a suffix-loaded thread is returned as it
+	 * is rather than silently upgraded, because a synchronous caller cannot use the
+	 * full array until the promise from `ensureMessagesLoaded` has resolved.
 	 */
 	getThreadWithMessages(threadId: string): ThreadType | undefined;
+	/**
+	 * The global index of `messages[0]` in the resident window. Zero when the thread
+	 * has not been loaded or its full history is resident. Readers that keep indices
+	 * across a suffix-to-full upgrade must store global indices, never local positions.
+	 */
+	getMessageWindowStart(threadId: string): number;
 	/**
 	 * Resolves once the thread's messages are in memory. A log thread's messages are read
 	 * from its file, so anything that needs the whole array must wait for this rather than
@@ -1385,6 +1398,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// "nuclear option" for clearing user data, scope-agnostic.
 		for (const k of Object.keys(this._pinnedThreadIdsByWorkspace)) delete this._pinnedThreadIdsByWorkspace[k]
 		this._loadedMessageThreadIds.clear()
+		this._messageWindowStartOfThreadId.clear()
 		this._storePinnedThreadIdsByWorkspace()
 		this.openNewThread()
 		this._onDidChangeCurrentThread.fire()
@@ -1460,9 +1474,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	// `_pendingMessageKeyWrites`; its messages are appended to
 	// `threads/<id>/messages.jsonl` instead. See the helpers below.
 	private readonly _threadStore: IChannel
-	// Log loads in flight, so two callers of `_ensureMessagesLoaded` share one read
-	// rather than racing two.
-	private readonly _threadLoads = new Map<string, Promise<void>>()
+	// Loads in flight, with the index window each read starts at. A load for a later
+	// window is covered by one that starts at an earlier window; a full load requested
+	// while only a suffix is resident (or loading) waits for that read and then upgrades.
+	private readonly _threadLoads = new Map<string, { start: number, promise: Promise<void> }>()
 	// Bumped by every `switchToThread`, so a switch whose log read resolves late cannot
 	// land on top of a newer one.
 	private _switchGeneration = 0
@@ -1470,6 +1485,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	// At startup, only metadata is loaded for all threads; messages are
 	// loaded on demand when the user switches to a thread.
 	private _loadedMessageThreadIds = new Set<string>()
+	// Global index of the first entry in a resident `messages` array. Absent/0 means the
+	// whole history is resident. A suffix load starts at the latest compaction boundary,
+	// so its first array element is that boundary in the log, not index 0.
+	private readonly _messageWindowStartOfThreadId = new Map<string, number>()
 
 	// Codespan links that failed to resolve during THIS session, per thread and
 	// message. Holding them here is what stops the renderer repeating an expensive
@@ -1548,7 +1567,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// unloaded thread keeps the stored label. Omitted while undefined: a
 				// metadata-only load holds no messages and would otherwise erase it.
 				if (thread.storeFormatVersion === THREAD_STORE_FORMAT_LOG) {
-					const label = this._loadedMessageThreadIds.has(thread.id)
+					// Only a full resident array contains the first user message. A suffix
+					// load must keep the stored label rather than derive a new one from
+					// its middle of the conversation.
+					const fullyLoaded = this._loadedMessageThreadIds.has(thread.id)
+						&& (this._messageWindowStartOfThreadId.get(thread.id) ?? 0) === 0
+					const label = fullyLoaded
 						? ChatThreadService._titleFromMessages(thread.messages)
 						: value
 					if (label !== undefined) metadata[key] = label
@@ -1562,7 +1586,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// in memory. A metadata-only thread carries `messages: []`, and pruning
 				// against that would drop every link the thread has ever cached — so an
 				// unloaded thread passes `undefined`, which disables the range check.
-				const messageCount = this._loadedMessageThreadIds.has(thread.id) ? thread.messages.length : undefined
+				const fullyLoaded = this._loadedMessageThreadIds.has(thread.id)
+					&& (this._messageWindowStartOfThreadId.get(thread.id) ?? 0) === 0
+				const messageCount = fullyLoaded ? thread.messages.length : undefined
 				metadata[key] = ChatThreadService._stripRuntimeState(value, messageCount)
 			} else {
 				metadata[key] = value
@@ -2020,6 +2046,31 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return thread
 	}
 
+	private _windowStartOf(threadId: string): number {
+		return this._messageWindowStartOfThreadId.get(threadId) ?? 0
+	}
+
+	/** Whether the resident message array starts at global index 0 and covers the head. */
+	private _hasFullMessages(threadId: string): boolean {
+		return this._loadedMessageThreadIds.has(threadId) && this._windowStartOf(threadId) === 0
+	}
+
+	/**
+	 * A suffix window starts after earlier messages, so at least one earlier user turn is
+	 * implied even when only one user message is visible in it. An empty/unloaded thread
+	 * is not multi-turn; notifications for a thread are sent only while it is running.
+	 */
+	private _isMultiTurn(threadId: string): boolean {
+		const thread = this.state.allThreads[threadId]
+		if (!thread) return false
+		if (this._windowStartOf(threadId) > 0) return true
+		return thread.messages.filter(m => m.role === 'user').length > 1
+	}
+
+	private _localBoundaryOf(threadId: string, boundaryIdx: number | undefined): number | undefined {
+		return boundaryIdx === undefined ? undefined : Math.max(0, boundaryIdx - this._windowStartOf(threadId))
+	}
+
 	/** Load messages for a thread on demand (lazy message loading).
 	 *  At startup, only metadata is loaded for all threads to avoid
 	 *  deserializing 25k+ messages into renderer memory. This method
@@ -2031,39 +2082,73 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 *  `void _ensureMessagesLoaded(id)` keeps its old meaning at the call sites that
 	 *  cannot wait. */
 	private _ensureMessagesLoaded(threadId: string): Promise<void> {
-		if (this._loadedMessageThreadIds.has(threadId)) return Promise.resolve()
-		const inFlight = this._threadLoads.get(threadId)
-		if (inFlight) return inFlight
-
-		const load = this._loadMessages(threadId)
-		const settled = load.finally(() => {
-			if (this._threadLoads.get(threadId) === settled) this._threadLoads.delete(threadId)
-		})
-		this._threadLoads.set(threadId, settled)
-		return settled
+		return this._ensureMessagesLoadedFrom(threadId, 0)
 	}
 
-	private async _loadMessages(threadId: string): Promise<void> {
-		if (this._loadedMessageThreadIds.has(threadId)) return
+	/**
+	 * A send needs the context from the latest summary point, not the whole visible
+	 * transcript. If the thread is already resident from an earlier index this is a no-op.
+	 */
+	private _ensureContextLoaded(threadId: string): Promise<void> {
+		const boundary = this.state.allThreads[threadId]?.compactionBoundaryIdx
+		return this._ensureMessagesLoadedFrom(threadId, Math.max(0, boundary ?? 0))
+	}
+
+	private _ensureMessagesLoadedFrom(threadId: string, startAt: number): Promise<void> {
+		const requestedStart = Math.max(0, startAt)
+		if (this._loadedMessageThreadIds.has(threadId) && this._windowStartOf(threadId) <= requestedStart) {
+			return Promise.resolve()
+		}
+		const inFlight = this._threadLoads.get(threadId)
+		if (inFlight) {
+			if (inFlight.start <= requestedStart) return inFlight.promise
+			// A load for a later window does not cover this request. Wait for it to land
+			// (or fail), then ask again; the second call starts the earlier-window load.
+			return inFlight.promise.then(() => this._ensureMessagesLoadedFrom(threadId, requestedStart))
+		}
+
+		const load = this._loadMessages(threadId, requestedStart)
+		const entry: { start: number, promise: Promise<void> } = { start: requestedStart, promise: Promise.resolve() }
+		entry.promise = load.finally(() => {
+			if (this._threadLoads.get(threadId) === entry) this._threadLoads.delete(threadId)
+		})
+		this._threadLoads.set(threadId, entry)
+		return entry.promise
+	}
+
+	private async _loadMessages(threadId: string, startAt: number): Promise<void> {
 		const existing = this.state.allThreads[threadId]
 		if (!existing) return
+		if (this._loadedMessageThreadIds.has(threadId) && this._windowStartOf(threadId) <= startAt) return
 
 		if (existing.storeFormatVersion === THREAD_STORE_FORMAT_LOG) {
-			await this._loadLogMessages(threadId, existing)
+			await this._loadLogMessages(threadId, startAt)
 			return
 		}
 
 		const fullThread = this._readThread(threadId, true)
 		if (!fullThread) return
 
+		const snapshot = startAt === 0 ? fullThread.messages : fullThread.messages.slice(startAt)
+		// A prefix load can run while this thread already has a newer resident suffix
+		// (for example when a background run is opened). Never replace that suffix with
+		// the older storage read; the storage write may still be in its debounce window.
+		const wasLoaded = this._loadedMessageThreadIds.has(threadId)
+		const residentStart = wasLoaded
+			? this._windowStartOf(threadId)
+			: undefined
+		const messages = residentStart !== undefined && residentStart > startAt
+			? mergeMessageWindows(snapshot, startAt, existing.messages, residentStart)
+			: snapshot
 		this._loadedMessageThreadIds.add(threadId)
+		this._messageWindowStartOfThreadId.set(threadId, startAt)
 
 		// Only trigger a state update if we actually got messages —
 		// avoids a redundant re-render for threads that are genuinely empty
-		if (fullThread.messages.length > 0) {
+		if (messages.length > 0 || existing.messages.length > 0) {
 			const updatedThread = {
 				...existing,
-				messages: fullThread.messages,
+				messages,
 				// _readThread remaps the boundary for threads that still carry
 				// checkpoint-era gaps and persists the correction. Take that one
 				// field into memory too, or the session keeps using the stale
@@ -2074,7 +2159,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// fullThread would also overwrite in-memory state with the
 				// persisted copy, which can be older than memory whenever a
 				// write is still sitting in the 500ms coalescing window.
-				...(fullThread.compactionBoundaryIdx !== undefined
+				...(!wasLoaded && fullThread.compactionBoundaryIdx !== undefined
 					? { compactionBoundaryIdx: fullThread.compactionBoundaryIdx }
 					: {}),
 			}
@@ -2083,22 +2168,47 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		}
 	}
 
-	private async _loadLogMessages(threadId: string, existing: ThreadType): Promise<void> {
-		const read = await this._threadStore.call('readAll', { threadId }) as ThreadStoreReadResult
-		// The thread can be deleted while its file is being read. Publishing it again
-		// here would put a deleted thread back into memory.
-		if (!this.state.allThreads[threadId]) return
+	private async _loadLogMessages(threadId: string, fromIndex: number): Promise<void> {
+		const records: LogRecord<ChatMessage>[] = []
+		let cursor: string | undefined
+		let restarts = 0
+		for (;;) {
+			const params: ThreadStoreReadChunkParams = {
+				threadId,
+				...(fromIndex > 0 ? { fromIndex } : {}),
+				...(cursor ? { cursor } : {}),
+			}
+			const chunk = await this._threadStore.call('readChunk', params) as ThreadStoreReadChunkResult
+			// The thread can be deleted while its file is being read. Publishing it again
+			// here would put a deleted thread back into memory.
+			if (!this.state.allThreads[threadId]) return
+			if (chunk.restart) {
+				// A rewrite or truncation invalidated the snapshot. Restart from byte 0 with
+				// the same index window; a log that keeps being rewritten cannot loop here.
+				if (++restarts > 3) throw new Error(`[thread-log] ${threadId}: log changed repeatedly while loading`)
+				records.length = 0
+				cursor = undefined
+				continue
+			}
+			if (!chunk.exists) break
 
-		this._loadedMessageThreadIds.add(threadId)
-		if (!read.exists) return
+			// Parsed here, with the reviver: a message's URIs are stored as plain JSON and only
+			// become `URI` instances where they are revived. The main process cannot do it —
+			// IPC strips the prototype again on the way over — so the store hands over text.
+			// Async: each page must not block the window while it decodes.
+			if (chunk.text.length > 0) {
+				const decoded = await decodeLogAsync<ChatMessage>(chunk.text, ChatThreadService._storageReviver)
+				if (!this.state.allThreads[threadId]) return
+				records.push(...decoded.records)
+			}
+			if (chunk.done) break
+			if (!chunk.cursor) throw new Error(`[thread-log] ${threadId}: readChunk returned no continuation`)
+			cursor = chunk.cursor
+		}
 
-		// Parsed here, with the reviver: a message's URIs are stored as plain JSON and only
-		// become `URI` instances where they are revived. The main process cannot do it —
-		// IPC strips the prototype again on the way over — so the store hands over text.
-		// Async: a multi-megabyte log must not block the window (an inbound external
-		// message to an unloaded thread waits on this decode).
-		const decoded = await decodeLogAsync<ChatMessage>(read.text, ChatThreadService._storageReviver)
-		const folded = foldRecords(decoded.records)
+		const current = this.state.allThreads[threadId]
+		if (!current) return
+		const folded = foldRecords(records, fromIndex)
 
 		if (folded.gapIndices.length > 0) {
 			// Repacking around the gap is the renumbering the log exists to remove, so
@@ -2106,13 +2216,27 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			console.error(`[thread-log] ${threadId}: missing message indices, first ${folded.gapIndices[0]}`)
 		}
 
-		const messages = folded.messages
-		const title = ChatThreadService._titleFromMessages(messages)
-		const titleChanged = title !== undefined && existing.title !== title
-		if (messages.length === 0 && !titleChanged) return
+		// The log read is a snapshot: the main process deliberately ignores appends
+		// that arrive after it starts. If this is a full-history upgrade of a thread
+		// that already has a newer suffix in memory, the prefix fills in but the
+		// resident suffix wins. The current state is re-read here, after the await,
+		// so messages appended while the read was in flight are in that suffix.
+		const residentStart = this._loadedMessageThreadIds.has(threadId)
+			? this._windowStartOf(threadId)
+			: undefined
+		const messages = residentStart !== undefined && residentStart > fromIndex
+			? mergeMessageWindows(folded.messages, fromIndex, current.messages, residentStart)
+			: folded.messages
+		this._loadedMessageThreadIds.add(threadId)
+		this._messageWindowStartOfThreadId.set(threadId, fromIndex)
+		// A suffix load starts at a compaction boundary, so it does not contain the first
+		// user message the title is derived from. Keep the persisted title in that case.
+		const title = fromIndex === 0 ? ChatThreadService._titleFromMessages(messages) : undefined
+		const titleChanged = title !== undefined && current.title !== title
+		if (messages.length === 0 && current.messages.length === 0 && !titleChanged) return
 
 		const updatedThread: ThreadType = {
-			...existing,
+			...current,
 			messages,
 			// A log thread's label cannot be derived from message keys on the next
 			// metadata-only read, so it is written with the thread the first time it is
@@ -2653,6 +2777,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			}
 
 		}
+
+		// A finished child viewed while it settled stays resident until the user
+		// leaves it. That switch is exactly this state transition, so release it now
+		// (the next switch back reloads its full log through the normal view path).
+		if (outgoingThreadId !== undefined) this._maybeEvictSettledChildMessages(outgoingThreadId)
 	}
 
 	private _setStreamState(threadId: string, state: ThreadStreamState[string]) {
@@ -4080,7 +4209,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// The parent must be loaded: a child copies its workspace, its grant and its
 		// frozen instructions, and a delegation is called from a run, which loads the
 		// thread it belongs to.
-		const parent = this.getThreadWithMessages(request.parentThreadId)
+		// Only metadata is needed here. getThreadWithMessages would start a full-history
+		// load when the caller is running from a suffix window, defeating that window.
+		const parent = this.state.allThreads[request.parentThreadId]
 		if (!parent) throw new Error('Cannot delegate: the thread this tool call belongs to is not loaded.')
 
 		// Refuses depth 2, an empty alias, an over-long alias — see
@@ -4144,7 +4275,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// left out of it would be persisted and unreachable on the next launch, which
 		// is not "inspectable". Not pinned: `pinnedThreadIds` is the tab strip, and a
 		// fan-out must not become a strip of tabs.
+		child.initialTask = task
 		this._loadedMessageThreadIds.add(child.id)
+		this._messageWindowStartOfThreadId.set(child.id, 0)
 		this._storeThread(child.id, child, true)
 		this._setState({ allThreads: { ...this.state.allThreads, [child.id]: child } })
 
@@ -4585,7 +4718,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * the parent now would quietly move a running child onto a newer prompt.
 	 */
 	continueSubagent(request: ContinueSubagentRequest): StartedSubagent {
-		const parent = this.getThreadWithMessages(request.parentThreadId)
+		// Only the parent id is needed to resolve the child; do not upgrade a suffix
+		// window to full history just to look up a handle.
+		const parent = this.state.allThreads[request.parentThreadId]
 		if (!parent) throw new Error('Cannot send a message: the thread this tool call belongs to is not loaded.')
 
 		const child = this._childOf(parent.id, request)
@@ -4616,6 +4751,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const children = this._childrenOf(parentThreadId).filter(child => opts?.includeArchived === true || child.archivedAt === undefined)
 		return children.map(child => {
 			const firstUser = child.messages.find(m => m.role === 'user')
+			// An evicted (or suffix-loaded) child has no first message in resident
+			// memory. The spawn task is persisted on the child so its identity survives.
+			const task = child.initialTask
+				?? (firstUser?.role === 'user' ? (firstUser.displayContent ?? firstUser.content ?? '') : '')
 			// Reported the way collect reports it, so the two tools cannot disagree about a
 			// child whose window closed: `running: false` with no status reads as "still
 			// working" and sends a manager back to collect for something that will never
@@ -4628,7 +4767,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				alias: child.alias ?? null,
 				running: status === 'running',
 				resultStatus: status === 'running' ? undefined : status,
-				task: firstUser?.role === 'user' ? (firstUser.displayContent ?? firstUser.content ?? '') : '',
+				task,
 				// What it is doing now, from the same state the child's row renders: one
 				// fact, two readers, and neither has to poll to get it.
 				current: childCurrentStepOf(this.streamState[child.id], this._stepStartedAtOfThreadId.get(child.id)),
@@ -4824,6 +4963,14 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const rootPath = thread.workspaceUri ? URI.parse(thread.workspaceUri).path : undefined
 		const seen = new Set<string>()
 		const files: string[] = []
+		// A continued child whose resident window starts at a compaction boundary no
+		// longer has the earlier successful write rows. Carry the persisted result
+		// forward, then merge whatever completed writes are still in the suffix.
+		for (const relative of thread.resultFilesTouched ?? []) {
+			if (typeof relative !== 'string' || seen.has(relative)) continue
+			seen.add(relative)
+			files.push(relative)
+		}
 		for (const m of thread.messages) {
 			if (m.role !== 'tool' || m.type !== 'success') continue
 			if (!ChatThreadService._WRITE_TOOL_NAMES.has(m.name)) continue
@@ -4917,10 +5064,23 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const summary = [head, conveyed].filter(part => part.length > 0).join('\n\n')
 			|| 'The child finished without reporting anything back.'
 
+		// Snapshot what the parent's report needs while the child's messages (possibly
+		// only a suffix after a continuation) are still resident.
+		const filesTouched = this._filesTouchedBy(childThreadId)
 		if (thread) {
-			const updated: ThreadType = { ...thread, resultStatus: status, resultSummary: summary }
+			const firstUser = thread.messages.find(m => m.role === 'user')
+			const initialTask = thread.initialTask
+				?? (firstUser?.role === 'user' ? (firstUser.displayContent ?? firstUser.content ?? '') : undefined)
+			const updated: ThreadType = {
+				...thread,
+				resultStatus: status,
+				resultSummary: summary,
+				resultFilesTouched: filesTouched,
+				...(initialTask !== undefined ? { initialTask } : {}),
+			}
 			this._setState({ allThreads: { ...this.state.allThreads, [childThreadId]: updated } })
 			this._storeThread(childThreadId, updated)
+			this._maybeEvictSettledChildMessages(childThreadId)
 		}
 
 		const usage = this.cumulativeUsageThisThreadOfThreadId[childThreadId] ?? thread?.cumulativeUsageThisThread ?? undefined
@@ -4933,11 +5093,38 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return {
 			status,
 			summary,
-			filesTouched: this._filesTouchedBy(childThreadId),
+			filesTouched,
 			childThreadId,
 			...(usage ? { usage } : {}),
 			...(status === 'error' ? { error: summary } : {}),
 		}
+	}
+
+	/**
+	 * Drop a settled child's message array while keeping its report, status and task.
+	 * This is a memory decision only: the child's log is untouched, so opening it or
+	 * continuing it loads the needed window back from disk. A child that is currently
+	 * viewed, running, waiting on a tool, or being loaded is pinned; leaving a viewed
+	 * child runs this again through the outgoing half of `_setState`.
+	 */
+	private _maybeEvictSettledChildMessages(threadId: string): void {
+		const thread = this.state.allThreads[threadId]
+		if (!thread || !isChildThread(thread)) return
+		if (this.state.currentThreadId === threadId) return
+		if (this._runningChildIds.has(threadId) || this._childRunStartedAtOfThreadId.has(threadId)) return
+		if (this.streamState[threadId]?.isRunning !== undefined) return
+		if (this._threadLoads.has(threadId)) return
+		if (!this._loadedMessageThreadIds.has(threadId)) return
+		if (thread.resultStatus === undefined) return
+
+		this._loadedMessageThreadIds.delete(threadId)
+		this._messageWindowStartOfThreadId.delete(threadId)
+		this._failedCodespanLinks.delete(threadId)
+		if (thread.messages.length === 0) return
+
+		const { mountedInfo: _mountedInfo, ...stateWithoutMount } = thread.state
+		const evicted: ThreadType = { ...thread, messages: [], state: stateWithoutMount }
+		this._setState({ allThreads: { ...this.state.allThreads, [threadId]: evicted } })
 	}
 
 	private async _runChatAgent({
@@ -5093,7 +5280,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 					const liveChars = liveViewChars({
 						messages: threadNow.messages,
 						summary: threadNow.compactionSummary,
-						boundaryIdx: threadNow.compactionBoundaryIdx,
+						// thread.messages is the resident window; the stored boundary is a
+						// global log index. liveViewChars slices the local array.
+						boundaryIdx: this._localBoundaryOf(threadId, threadNow.compactionBoundaryIdx),
 					})
 					// The provider's count for the previous request is the size of everything
 					// about to be resent; the char count of the live view is only for the two
@@ -5129,8 +5318,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// means the summary sits in front of the entire history) and the load
 			// path's remap can produce exactly 0. Testing it for truthiness
 			// silently discarded the compaction.
-			const manualCompaction = currentThread?.compactionSummary && currentThread.compactionBoundaryIdx !== undefined
-				? { summary: currentThread.compactionSummary, boundaryIdx: currentThread.compactionBoundaryIdx }
+			const localBoundary = this._localBoundaryOf(threadId, currentThread?.compactionBoundaryIdx)
+			const manualCompaction = currentThread?.compactionSummary && localBoundary !== undefined
+				? { summary: currentThread.compactionSummary, boundaryIdx: localBoundary }
 				: undefined
 			// Rebuilds the request from the thread's current messages. Callable
 			// more than once per iteration: a request the provider rejects for
@@ -5535,6 +5725,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		if (isChildThread(thread)) return
 		if (!modelSelection) return
 		if (thread.customTitle?.trim()) return
+		// A suffix window does not contain the thread's first turn; a title generated
+		// from it would name the conversation after a later message. Keep the stored
+		// title and retry on a turn where the full history is resident.
+		if (!this._hasFullMessages(threadId)) return
 		if (this._titleGenInFlightOfThreadId.has(threadId)) return
 		const firstUser = thread.messages.find(m => m.role === 'user')
 		// First assistant message *with text* — a tool-only first turn has
@@ -5607,7 +5801,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			],
 		}
 		// Write the changed message key
-		this._storeMessageKey(threadId, messageIdx, newMessage)
+		// The array index is local to the resident window; the log key is global.
+		this._storeMessageKey(threadId, this._windowStartOf(threadId) + messageIdx, newMessage)
 		const newThreads = { ...allThreads, [threadId]: updatedThread }
 		this._storeThread(threadId, updatedThread)
 		// doNotRefreshMountInfo: true — editing an existing message doesn't change
@@ -5805,8 +6000,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// paragraph, and the notification already carries the first eighty characters of
 		// the *parent's* question on its subtitle line.
 		if (thread.alias) return clean(thread.alias)
-		const firstUser = thread.messages.find(m => m.role === 'user')
-		if (firstUser?.role === 'user' && firstUser.displayContent) return clean(firstUser.displayContent)
+		// The first visible user message is only the opening question when the full
+		// history is resident. A suffix window keeps the stored label instead.
+		if (this._hasFullMessages(threadId)) {
+			const firstUser = thread.messages.find(m => m.role === 'user')
+			if (firstUser?.role === 'user' && firstUser.displayContent) return clean(firstUser.displayContent)
+		}
 		return thread.title ? clean(thread.title) : 'New Chat'
 	}
 
@@ -5855,8 +6054,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// body; the waiting line follows it so the reason for standing by is not lost.
 		const answer = this._getLastAssistantText(threadId)
 		const body = answer ? `${answer}\n\n${waiting}` : waiting
-		const thread = this.state.allThreads[threadId]
-		const isMultiTurn = !!thread && thread.messages.filter(m => m.role === 'user').length > 1
+		const isMultiTurn = this._isMultiTurn(threadId)
 		const question = isMultiTurn ? this._getLastUserQuestion(threadId) : undefined
 		const { notificationSound, notificationSoundVolume, notificationSoundKind } = this._settingsService.state.globalSettings
 
@@ -5908,8 +6106,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			const threadTitle = this._getThreadTitle(threadId)
 			// The identity line already shows the task for single-turn threads;
 			// only include the last question when there were multiple exchanges.
-			const thread = this.state.allThreads[threadId]
-			const isMultiTurn = !!thread && thread.messages.filter(m => m.role === 'user').length > 1
+			const isMultiTurn = this._isMultiTurn(threadId)
 			const question = isMultiTurn ? this._getLastUserQuestion(threadId) : undefined
 
 			if (error) {
@@ -5961,7 +6158,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// The thread is not necessarily the current one (a notification reply arrives
 		// with its own id). A log thread's messages arrive asynchronously, and appending
 		// to one that is not loaded would write index 0 over a conversation that exists.
-		await this._ensureMessagesLoaded(threadId)
+		// A send only needs what the model will see: from the latest compaction
+		// boundary (or message 0 when there is none). A viewed thread is already fully
+		// resident, so this is a no-op there, while a continued background child reads
+		// only its summary tail instead of re-loading and re-retaining the prefix.
+		await this._ensureContextLoaded(threadId)
 
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return // should never happen
@@ -6003,7 +6204,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// files/directories that changed since the last snapshot (persisted on
 		// the thread so it survives window reload).
 		const chatMode = this._chatModeOfThread(threadId)
-		const isFirstUserMessage = !thread.messages.some(m => m.role === 'user')
+		const isFirstUserMessage = this._windowStartOf(threadId) === 0
+			&& !thread.messages.some(m => m.role === 'user')
 		const needsFullListing = isFirstUserMessage || !thread.directorySnapshot
 		const { volatile: volatileBlock, directorySnapshot } = await this._convertToLLMMessagesService.generateChatVolatileContext({
 			chatMode,
@@ -6247,7 +6449,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Block editing messages in the compacted region — the LLM no longer
 		// sees their original content (only the summary), so re-sending from
 		// this point would produce degraded results.
-		if (thread.compactionBoundaryIdx !== undefined && messageIdx < thread.compactionBoundaryIdx) return
+		const globalMessageIdx = this._windowStartOf(thread.id) + messageIdx
+		if (thread.compactionBoundaryIdx !== undefined && globalMessageIdx < thread.compactionBoundaryIdx) return
 
 		const editedMessage = thread.messages[messageIdx]
 		if (editedMessage?.role !== 'user') {
@@ -6261,8 +6464,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// clear messages up to the index
 		const slicedMessages = thread.messages.slice(0, messageIdx)
 		const removedMessages = thread.messages.slice(messageIdx)
-		this._forgetFailedCodespanLinksFrom(thread.id, messageIdx)
-		this._deleteMessageKeysFrom(thread.id, messageIdx)
+		this._forgetFailedCodespanLinksFrom(thread.id, globalMessageIdx)
+		this._deleteMessageKeysFrom(thread.id, globalMessageIdx)
 		const updatedThread = { ...thread, messages: slicedMessages }
 		this._storeThread(thread.id, updatedThread)
 		this._setState({
@@ -6360,7 +6563,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		await Promise.all(copies)
 	}
 
-	private _getAllSeenFileURIs(threadId: string) {
+	private async _getAllSeenFileURIs(threadId: string): Promise<URI[]> {
+		// File-link history needs the whole conversation: a summary-window suffix or an
+		// evicted transcript does not contain every file the earlier turns referenced.
+		await this._ensureMessagesLoaded(threadId)
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return []
 
@@ -6439,7 +6645,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		}
 
 		// get history of all AI and user added files in conversation + store in reverse order (MRU)
-		const prevUris = this._getAllSeenFileURIs(threadId).reverse()
+		const prevUris = (await this._getAllSeenFileURIs(threadId)).reverse()
 
 		if (codespanType === 'file-or-folder') {
 			// A reply writes a path however it likes; the workspace search matches
@@ -6588,17 +6794,20 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	getCodespanLink({ codespanStr, messageIdx, threadId }: { codespanStr: string, messageIdx: number, threadId: string }): CodespanLocationLink | undefined {
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return undefined;
+		// Callers pass an index into the resident array; the cache is keyed by the
+		// message's global index so it stays valid when a suffix becomes full history.
+		const messageIdxGlobal = this._windowStartOf(threadId) + messageIdx
 
 		// A hit, ignoring stored failures — `lookupCodespanLink` is the one place that
 		// decides what counts, and it does not count a `null`. That is what makes a
 		// legacy null retry instead of reading back as an answer.
-		const link = lookupCodespanLink(thread.state.linksOfMessageIdx, messageIdx, codespanStr)
+		const link = lookupCodespanLink(thread.state.linksOfMessageIdx, messageIdxGlobal, codespanStr)
 		if (link) return link
 
 		// Failed earlier this session. Answering `null` rather than `undefined` is
 		// what tells the renderer not to try again: it treats any defined value as
 		// an answer, so the lookup runs at most once per session per span.
-		if (this._hasFailedCodespanLink(threadId, messageIdx, codespanStr)) return null
+		if (this._hasFailedCodespanLink(threadId, messageIdxGlobal, codespanStr)) return null
 
 		return undefined
 	}
@@ -6606,6 +6815,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	async addCodespanLink({ newLinkText, newLinkLocation, messageIdx, threadId }: { newLinkText: string, newLinkLocation: CodespanLocationLink, messageIdx: number, threadId: string }) {
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return
+		const messageIdxGlobal = this._windowStartOf(threadId) + messageIdx
 
 		// A failed resolution is not cached durably. Storing it as `null` used to be
 		// the whole bug: the next render read that null back as a hit and skipped the
@@ -6613,7 +6823,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// this session instead — the lookup is not repeated, and the next session
 		// tries again.
 		if (!isResolvedCodespanLink(newLinkLocation)) {
-			this._recordFailedCodespanLink(threadId, messageIdx, newLinkText)
+			this._recordFailedCodespanLink(threadId, messageIdxGlobal, newLinkText)
 			return
 		}
 
@@ -6627,8 +6837,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 						...thread.state,
 						linksOfMessageIdx: {
 							...thread.state.linksOfMessageIdx,
-							[messageIdx]: {
-								...thread.state.linksOfMessageIdx?.[messageIdx],
+							[messageIdxGlobal]: {
+								...thread.state.linksOfMessageIdx?.[messageIdxGlobal],
 								[newLinkText]: newLinkLocation
 							}
 						}
@@ -6648,13 +6858,18 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	getThreadWithMessages(threadId: string): ThreadType | undefined {
-		// Asynchronous for a log thread. Every caller is looking at the thread that is
-		// already active, and `switchToThread` loads it before it becomes current, so
-		// the returned thread is complete in practice. A thread that is not loaded yet
-		// reads as empty rather than blocking a notification path on file I/O. Callers
-		// that need the whole array must await `ensureMessagesLoaded` first.
-		void this._ensureMessagesLoaded(threadId)
-		return this.state.allThreads[threadId]
+		// A suffix window is already a usable thread; upgrading it here would make every
+		// synchronous reader a surprise full-history read. Only a thread with no resident
+		// window at all starts a load, and callers that need the whole array explicitly
+		// await `ensureMessagesLoaded`.
+		const thread = this.state.allThreads[threadId]
+		if (!thread) return undefined
+		if (!this._loadedMessageThreadIds.has(threadId)) void this._ensureMessagesLoaded(threadId)
+		return thread
+	}
+
+	getMessageWindowStart(threadId: string): number {
+		return this._windowStartOf(threadId)
 	}
 
 	ensureMessagesLoaded(threadId: string): Promise<void> {
@@ -7006,6 +7221,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			: [...this.state.pinnedThreadIds, newThread.id]
 		this._storeThread(newThread.id, newThread, true)
 		this._loadedMessageThreadIds.add(newThread.id) // new threads start empty — no need to load
+		this._messageWindowStartOfThreadId.set(newThread.id, 0)
 		this._setPinsForCurrentWorkspace(newPinned, { allThreads: newThreads, currentThreadId: newThread.id })
 	}
 
@@ -7018,6 +7234,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const newThread = newThreadObject(this._getCurrentWorkspaceIdentity())
 		this._storeThread(newThread.id, newThread, true)
 		this._loadedMessageThreadIds.add(newThread.id) // new threads start empty — no need to load
+		this._messageWindowStartOfThreadId.set(newThread.id, 0)
 		this._setState({ allThreads: { ...this.state.allThreads, [newThread.id]: newThread } })
 		return newThread.id
 	}
@@ -7079,6 +7296,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._pendingImageBytesByThread.delete(threadId)
 		this._requestTelemetryService.forgetThread(threadId)
 		this._loadedMessageThreadIds.delete(threadId)
+		this._messageWindowStartOfThreadId.delete(threadId)
+		this._failedCodespanLinks.delete(threadId)
 
 		// Clean up stream state and throttle scheduler to prevent memory leaks
 		delete this.streamState[threadId]
@@ -7143,6 +7362,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// just wrote for it are files nothing will ever reference again.
 		this._storeAllMessageKeys(newThread.id, newThread.messages)
 		this._loadedMessageThreadIds.add(newThread.id) // duplicated thread already has messages in memory
+		this._messageWindowStartOfThreadId.set(newThread.id, 0)
 		this._setPinsForCurrentWorkspace(newPinned, { allThreads: newThreads })
 		return newThread.id
 	}
@@ -7198,6 +7418,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._storeThread(newId, cloned, true)
 		this._storeAllMessageKeys(newId, cloned.messages)
 		this._loadedMessageThreadIds.add(newId) // cloned thread already has messages in memory
+		this._messageWindowStartOfThreadId.set(newId, 0)
 		// Drop in-memory telemetry mirrors for the new id (defensive — should
 		// be empty since the id is fresh, but keeps the maps strictly
 		// in-sync with what's persisted on the thread).
@@ -7472,7 +7693,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const { allThreads } = this.state
 		const oldThread = allThreads[threadId]
 		if (!oldThread) return // should never happen
-		const msgIdx = oldThread.messages.length
+		const msgIdx = this._windowStartOf(threadId) + oldThread.messages.length
 		const updatedThread = {
 			...oldThread,
 			lastModified: new Date().toISOString(),
@@ -7589,7 +7810,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			} : m
 		)
 		// Only the one changed message needs a new key
-		this._storeMessageKey(threadId, messageIdx, newMessages[messageIdx])
+		this._storeMessageKey(threadId, this._windowStartOf(threadId) + messageIdx, newMessages[messageIdx])
 		this._storeThread(threadId, { ...thread, messages: newMessages })
 		this._setState({
 			allThreads: {
@@ -7728,6 +7949,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		if (!modelSelection) return { status: 'failed', message: 'No model selected for Chat.' }
 
 		const chatMessages = thread.messages
+		const windowStart = this._windowStartOf(threadId)
 		const charsPerToken = this._convertToLLMMessagesService.getCharsPerToken(modelSelection.providerName, modelSelection.modelName)
 		const plan = this._planCompaction(chatMessages, protectTurns, modelSelection, charsPerToken)
 		if (plan.boundaryIdx <= 0) {
@@ -7741,7 +7963,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 					: `Nothing to compact outside the last ${protectTurns} turn${protectTurns === 1 ? '' : 's'}.`,
 			}
 		}
-		const boundaryIdx = plan.boundaryIdx
+		// The plan indexes the resident suffix; the stored boundary is a global log index.
+		const boundaryIdx = windowStart + plan.boundaryIdx
 
 		const targetPercent = Math.max(1, Math.round(100 - compactPercent))
 
@@ -7817,8 +8040,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const currentThread = this.state.allThreads[threadId]
 		const frozenAiInstructions = currentThread?.frozenAiInstructions
 		// See the matching comment in _runChatAgent — boundary 0 is valid.
-		const manualCompaction = currentThread?.compactionSummary && currentThread.compactionBoundaryIdx !== undefined
-			? { summary: currentThread.compactionSummary, boundaryIdx: currentThread.compactionBoundaryIdx }
+		const localExistingBoundary = currentThread?.compactionBoundaryIdx === undefined
+			? undefined
+			: Math.max(0, currentThread.compactionBoundaryIdx - windowStart)
+		const manualCompaction = currentThread?.compactionSummary && localExistingBoundary !== undefined
+			? { summary: currentThread.compactionSummary, boundaryIdx: localExistingBoundary }
 			: undefined
 
 		const { overridesOfModel } = this._settingsService.state
@@ -7895,7 +8121,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				threadId,
 				compactPercent,
 				boundaryIdx,
-				totalMessages: chatMessages.length,
+				totalMessages: windowStart + chatMessages.length,
 				model: `${modelSelection.providerName}/${modelSelection.modelName}`,
 				inputTranscript: summarizationPrompt,
 				outputSummary: summary.trim(),
@@ -7944,8 +8170,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				? `${directoryListing}\n\n[Conversation compacted — summary of prior context]\n\n${summary.trim()}`
 				: `[Conversation compacted — summary of prior context]\n\n${summary.trim()}`
 
+			// A full load can land while the summarisation request is in flight (for
+			// example, the user opens a background child). Keep that newer resident array;
+			// only the compaction fields this operation owns are replaced.
+			const latestThread = this.state.allThreads[threadId] ?? thread
 			const updatedThread: ThreadType = {
-				...thread,
+				...latestThread,
 				lastModified: new Date().toISOString(),
 				compactionSummary: summaryWithDirectory,
 				compactionBoundaryIdx: boundaryIdx,
