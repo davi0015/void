@@ -72,7 +72,7 @@ describe('codespan file resolution', () => {
 				const results = []
 				for (const span of spans) results.push(await resolve(span))
 
-				return { seen: svc._getAllSeenFileURIs(id).map((u) => u.path), results }
+				return { seen: (await svc._getAllSeenFileURIs(id)).map((u) => u.path), results }
 			}, { absolute })
 
 			// Guard, holding in every configuration: the thread has read nothing.

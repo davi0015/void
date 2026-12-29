@@ -42,7 +42,7 @@ import { URI } from '../../../../base/common/uri.js'
 import { IChatThreadService, QueuedMessage } from './chatThreadService.js'
 import { isChildThread } from '../common/childThreadLinkage.js'
 import { ToolMessage } from '../common/chatThreadServiceTypes.js'
-import { integrationMessagesChanged } from '../common/integrationScan.js'
+import { integrationMessagesChanged, integrationScanFloors } from '../common/integrationScan.js'
 import { BuiltinToolCallParams, BuiltinToolName, BuiltinToolResultType, ToolName } from '../common/toolsServiceTypes.js'
 import { LLMUsage } from '../common/sendLLMMessageTypes.js'
 import {
@@ -173,15 +173,15 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	// finals held while a conversation is being minted for an unbound
 	// thread (auto-mirror) — flushed on conversationBound
 	private readonly _pendingFinalOfThreadId = new Map<string, { text: string, usage: LLMUsage | undefined, heldAt: number }>()
-	// index of the last user message seen by the echo scan (floored lazily on
-	// the thread's first running tick) — only user messages above it are
+	// global index of the last user message seen by the echo scan (floored lazily
+	// on the thread's first running tick) — only user messages above it are
 	// echoed to the external conversation, history never is
 	private readonly _lastEchoedUserIdxOfThreadId = new Map<string, number>()
 	// text of the most recent externally-originated user message per thread —
 	// matching messages are skipped by the echo scan (already in the external
 	// thread) and the record is consumed
 	private readonly _inboundUserTextOfThreadId = new Map<string, string>()
-	// messages-array index captured on the thread's first running tick after a
+	// global message index captured on the thread's first running tick after a
 	// binding — tool and approval scans start at the turn's trigger message.
 	// A thread WITH history (adoption, auto-mirror, remembered-binding adoption
 	// after restart) must not replay every old tool status as if it just
@@ -418,11 +418,9 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	// Floor the scans at the thread's pre-turn history, lazily: a running
 	// turn means the messages are loaded, so the first stream tick of a
 	// binding is the earliest safe moment to read them. Doing this at bind
-	// time instead would load the full history of every bound thread on
-	// every proxy reconnect (getThreadWithMessages kicks off the load) —
-	// with multi-megabyte threads that alone froze the window for seconds,
-	// and an unloaded thread reads as empty, so the floor landed at 0 and a
-	// later turn would replay the whole history as "new".
+	// time instead would read the full history of every bound thread on
+	// every proxy reconnect. The floor is stored as a global index, because
+	// a suffix window may later be prepended with a full-history load.
 	//
 	// Returns whether a floor is known: callers must not scan until it is.
 	// An idle tick on a restored thread is deliberately not enough — it
@@ -430,24 +428,11 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	// then replay.
 	private _ensureScanFloor(threadId: string): boolean {
 		if (this._scanStartIdxOfThreadId.has(threadId)) return true
-		const messages = this._chatThreadService.getThreadWithMessages(threadId)?.messages ?? []
-
-		// the turn's trigger is the last user message; tool scans start at
-		// it so the turn's own tools are seen, everything below is history
-		let triggerUserIdx = -1
-		for (let i = messages.length - 1; i >= 0; i--)
-			if (messages[i].role === 'user') { triggerUserIdx = i; break }
-		if (triggerUserIdx === -1) return false
-
-		// echo floor is the user message *before* the trigger, so the trigger
-		// itself is still echoed when it originated in the editor (external
-		// ones are matched and skipped by the scan)
-		let prevUserIdx = -1
-		for (let i = triggerUserIdx - 1; i >= 0; i--)
-			if (messages[i].role === 'user') { prevUserIdx = i; break }
-
-		this._scanStartIdxOfThreadId.set(threadId, triggerUserIdx)
-		this._lastEchoedUserIdxOfThreadId.set(threadId, prevUserIdx)
+		const messages = this._chatThreadService.state.allThreads[threadId]?.messages ?? []
+		const floors = integrationScanFloors(messages, this._chatThreadService.getMessageWindowStart(threadId))
+		if (!floors) return false
+		this._scanStartIdxOfThreadId.set(threadId, floors.scanStartIdx)
+		this._lastEchoedUserIdxOfThreadId.set(threadId, floors.lastEchoedUserIdx)
 		return true
 	}
 
@@ -464,12 +449,12 @@ class IntegrationService extends Disposable implements IIntegrationService {
 
 		// a human-readable label for the anchor message the proxy will post
 		let title: string | undefined = thread.customTitle?.trim() || undefined
-		if (title === undefined) {
-			const withMessages = this._chatThreadService.getThreadWithMessages(thread.id)
-			const firstUser = withMessages?.messages.find(m => m.role === 'user')
+		if (title === undefined && this._chatThreadService.getMessageWindowStart(thread.id) === 0) {
+			const firstUser = thread.messages.find(m => m.role === 'user')
 			if (firstUser && firstUser.role === 'user' && firstUser.displayContent.trim() !== '')
 				title = firstUser.displayContent.slice(0, 80)
 		}
+		if (title === undefined) title = thread.title?.trim() || undefined
 
 		this._postOutbound({
 			type: 'createConversation',
@@ -510,7 +495,7 @@ class IntegrationService extends Disposable implements IIntegrationService {
 				// reference changed keeps the per-token ticks cheap on long bound threads,
 				// while still catching every in-place message edit. The scans stay anchored
 				// at the bind floor; the phase and approval maps dedupe.
-				const messages = this._chatThreadService.getThreadWithMessages(threadId)?.messages
+				const messages = this._chatThreadService.state.allThreads[threadId]?.messages
 				if (messages !== undefined && integrationMessagesChanged(this._lastScannedMessagesOfThreadId.get(threadId), messages)) {
 					this._lastScannedMessagesOfThreadId.set(threadId, messages)
 
@@ -564,15 +549,19 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	// matched by text and skipped; queued follow-ups echo when their own
 	// turn starts (each append is followed by a stream tick)
 	private _scanUserMessages(threadId: string, conversationKey: string): void {
-		const thread = this._chatThreadService.getThreadWithMessages(threadId)
+		const thread = this._chatThreadService.state.allThreads[threadId]
 		if (!thread) return
 		const messages = thread.messages
+		const windowStart = this._chatThreadService.getMessageWindowStart(threadId)
 		const fromIdx = (this._lastEchoedUserIdxOfThreadId.get(threadId) ?? -1) + 1
 		let lastSeen = fromIdx - 1
-		for (let i = fromIdx; i < messages.length; i++) {
+		const startLocal = Math.max(0, fromIdx - windowStart)
+		for (let i = startLocal; i < messages.length; i++) {
+			const messageIdx = windowStart + i
+			if (messageIdx < fromIdx) continue
 			const m = messages[i]
 			if (m.role !== 'user') continue
-			lastSeen = i
+			lastSeen = messageIdx
 			const inboundText = this._inboundUserTextOfThreadId.get(threadId)
 			if (inboundText !== undefined && m.displayContent === inboundText) {
 				this._inboundUserTextOfThreadId.delete(threadId)
@@ -585,11 +574,12 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	}
 
 	private _scanToolMessages(threadId: string, conversationKey: string): void {
-		const thread = this._chatThreadService.getThreadWithMessages(threadId)
+		const thread = this._chatThreadService.state.allThreads[threadId]
 		if (!thread) return
 
 		const startIdx = this._scanStartIdxOfThreadId.get(threadId) ?? 0
-		for (let i = startIdx; i < thread.messages.length; i++) {
+		const windowStart = this._chatThreadService.getMessageWindowStart(threadId)
+		for (let i = Math.max(0, startIdx - windowStart); i < thread.messages.length; i++) {
 			const m = thread.messages[i]
 			if (m.role !== 'tool') continue
 			// 'tool_request' is surfaced by _scanApprovalRequests instead
@@ -616,11 +606,12 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	}
 
 	private _scanApprovalRequests(threadId: string, conversationKey: string): void {
-		const thread = this._chatThreadService.getThreadWithMessages(threadId)
+		const thread = this._chatThreadService.state.allThreads[threadId]
 		if (!thread) return
 
 		const startIdx = this._scanStartIdxOfThreadId.get(threadId) ?? 0
-		for (let i = startIdx; i < thread.messages.length; i++) {
+		const windowStart = this._chatThreadService.getMessageWindowStart(threadId)
+		for (let i = Math.max(0, startIdx - windowStart); i < thread.messages.length; i++) {
 			const m = thread.messages[i]
 			if (m.role !== 'tool' || m.type !== 'tool_request') continue
 			const key = `${threadId}:${m.id}`
@@ -674,7 +665,7 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	}
 
 	private _finalOfThreadId(threadId: string): { text: string, usage: LLMUsage | undefined } | undefined {
-		const thread = this._chatThreadService.getThreadWithMessages(threadId)
+		const thread = this._chatThreadService.state.allThreads[threadId]
 		if (!thread) return undefined
 
 		// One final per turn: the LAST assistant message of the turn, i.e. what
@@ -728,7 +719,7 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	// anchor. Capped to keep protocol frames small; the thread itself has
 	// the full text.
 	private _openingMessageOf(threadId: string): string | undefined {
-		const withMessages = this._chatThreadService.getThreadWithMessages(threadId)
+		const withMessages = this._chatThreadService.state.allThreads[threadId]
 		const lastUser = withMessages ? [...withMessages.messages].reverse().find(m => m.role === 'user') : undefined
 		if (!lastUser || lastUser.role !== 'user' || lastUser.displayContent.trim() === '') return undefined
 		return lastUser.displayContent.slice(0, 2000)
@@ -740,13 +731,15 @@ class IntegrationService extends Disposable implements IIntegrationService {
 	// context). Mirrors the anchor-label derivation in mirrorCurrentChat.
 	private _threadTitleOf(threadId: string): string | undefined {
 		const thread = this._chatThreadService.state.allThreads[threadId]
-		const custom = thread?.customTitle?.trim()
+		if (!thread) return undefined
+		const custom = thread.customTitle?.trim()
 		if (custom) return custom
-		const withMessages = this._chatThreadService.getThreadWithMessages(threadId)
-		const firstUser = withMessages?.messages.find(m => m.role === 'user')
-		if (firstUser && firstUser.role === 'user' && firstUser.displayContent.trim() !== '')
-			return firstUser.displayContent.slice(0, 80)
-		return undefined
+		if (this._chatThreadService.getMessageWindowStart(threadId) === 0) {
+			const firstUser = thread.messages.find(m => m.role === 'user')
+			if (firstUser && firstUser.role === 'user' && firstUser.displayContent.trim() !== '')
+				return firstUser.displayContent.slice(0, 80)
+		}
+		return thread.title?.trim() || undefined
 	}
 
 	private _postOutbound(payload: IntegrationOutbound): void {
