@@ -241,15 +241,19 @@ export type FoldedLog<M> = {
  * is a function of the records' contents, not of their positions, so nothing can be
  * renumbered by a missing line.
  */
-export function foldRecords<M>(records: readonly LogRecord<M>[]): FoldedLog<M> {
+export function foldRecords<M>(records: readonly LogRecord<M>[], fromIndex = 0): FoldedLog<M> {
 	const winner = new Map<number, number>()
-	for (let n = 0; n < records.length; n++) winner.set(records[n].i, n)
+	for (let n = 0; n < records.length; n++) {
+		// A suffix read can begin at a compaction boundary, which need not be 0. The
+		// absent prefix is the caller's window start, not a gap in the log.
+		if (records[n].i >= fromIndex) winner.set(records[n].i, n)
+	}
 
 	const indices = Array.from(winner.keys()).sort((a, b) => a - b)
 	const messages = indices.map(i => records[winner.get(i)!].m)
 
 	const gapIndices: number[] = []
-	let next = 0
+	let next = fromIndex
 	for (const i of indices) {
 		for (; next < i; next++) gapIndices.push(next)
 		next = i + 1
