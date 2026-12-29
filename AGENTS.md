@@ -234,10 +234,16 @@ Reuse it. Do not rebuild launch plumbing per test.
 - **`node-pty` 1.2.0 cannot read input on Windows, and nothing will tell you.** Bumping it
   (#121, which fixed macOS fd leaks) leaves every terminal open with output flowing and every
   keystroke silently dropped: with 1.2.0 the pty host utility process never heartbeats
-  ("No ptyHost heartbeat after 12 seconds") and exits 0. `test/void/terminal-input.test.mjs` is
-  the guard — it types a command into a terminal and checks the shell ran it. Do not re-upgrade
-  without running that on Windows.
-- **The macOS fd workaround in `terminalProcess.ts` must stay gated to `darwin`.** It writes
-  input with `fs.write(ptyProcess.fd, ...)`, and on Windows `fd` is a console handle rather than
-  a file descriptor, so an un-gated workaround writes keystrokes where nothing reads them. The
-  terminal looks alive and takes no input.
+  ("No ptyHost heartbeat after 12 seconds") and exits 0. `package.json` therefore keeps
+  macOS/Linux on `node-pty` 1.2.0 and selects the `node-pty-win32` npm alias, pinned to
+  1.1.0-beta33, in `terminalProcess.ts` on Windows; the remote server installs both too because
+  it shares that file. Do not point the alias at 1.2.0 or drop it from either package; the
+  lockfiles must resolve it to 1.1.0-beta33 (`nodePtyVersion.test.ts`). `test/void/terminal-input.test.mjs`
+  is the behavioural guard — it types a command into a terminal and checks the shell ran it.
+  Do not change the node-pty pins without running that on Windows with the matching
+  `node_modules`, not the stale local copy.
+- **Do not write terminal input with `fs.write(ptyProcess.fd, ...)` on Windows.** `fd` is a
+  console handle rather than a file descriptor there, so keystrokes go where nothing reads them:
+  the terminal looks alive and takes no input. The old macOS workaround was removed when macOS
+  moved to node-pty 1.2.0's own write path; if a macOS-only workaround is ever reintroduced, it
+  must stay gated to `darwin`.

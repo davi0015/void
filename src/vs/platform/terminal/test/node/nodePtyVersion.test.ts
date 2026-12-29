@@ -40,4 +40,21 @@ suite('platform - terminal node-pty dependency', () => {
 			'remote/package-lock.json must resolve the same node-pty version as package-lock.json',
 		);
 	});
+
+	// The 1.2.0 line cannot start the desktop pty host on Windows: terminals open
+	// and take focus, but no keystroke reaches the shell. The desktop and remote
+	// server both load `node-pty-win32` on Windows, so both must install the same
+	// 1.1.0 line and neither lockfile may drift back onto 1.2.0 for that alias.
+	test('desktop and remote pin the Windows node-pty alias to the 1.1.0 line', () => {
+		const root = readJson('package.json');
+		const remote = readJson('remote/package.json');
+		const rootLock = readJson('package-lock.json');
+		const remoteLock = readJson('remote/package-lock.json');
+		const expected = 'npm:node-pty@1.1.0-beta33';
+
+		strictEqual(root.dependencies['node-pty-win32'], expected, 'package.json must keep Windows on node-pty 1.1.0-beta33');
+		strictEqual(remote.dependencies['node-pty-win32'], expected, 'remote/package.json must keep Windows on node-pty 1.1.0-beta33');
+		strictEqual(rootLock.packages['node_modules/node-pty-win32']?.version, '1.1.0-beta33', 'package-lock.json must resolve the Windows alias to 1.1.0-beta33');
+		strictEqual(remoteLock.packages['node_modules/node-pty-win32']?.version, '1.1.0-beta33', 'remote/package-lock.json must resolve the Windows alias to 1.1.0-beta33');
+	});
 });
