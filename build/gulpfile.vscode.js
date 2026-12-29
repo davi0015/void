@@ -318,6 +318,8 @@ function packageTask(platform, arch, sourceFolderName, destinationFolderName, op
 				'**/node-pty/build/Release/conpty/*',
 				'**/node-pty/lib/worker/conoutSocketWorker.js',
 				'**/node-pty/lib/shared/conout.js',
+				'**/node-pty-win32/build/Release/*',
+				'**/node-pty-win32/build/Release/conpty/*',
 				'**/*.wasm',
 				'**/@vscode/vsce-sign/bin/*',
 			], [

@@ -109,6 +109,20 @@ node-pty/third_party/**
 !node-pty/build/Release/*.node
 !node-pty/build/Release/conpty/conpty.dll
 !node-pty/build/Release/conpty/OpenConsole.exe
+node-pty-win32/binding.gyp
+node-pty-win32/build/**
+node-pty-win32/src/**
+node-pty-win32/lib/*.test.js
+node-pty-win32/tools/**
+node-pty-win32/deps/**
+node-pty-win32/scripts/**
+node-pty-win32/third_party/**
+!node-pty-win32/build/Release/spawn-helper
+!node-pty-win32/build/Release/*.exe
+!node-pty-win32/build/Release/*.dll
+!node-pty-win32/build/Release/*.node
+!node-pty-win32/build/Release/conpty/conpty.dll
+!node-pty-win32/build/Release/conpty/OpenConsole.exe
 
 @parcel/watcher/binding.gyp
 @parcel/watcher/build/**

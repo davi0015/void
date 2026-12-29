@@ -8,6 +8,7 @@ import { exec } from 'child_process';
 import { timeout } from '../../../base/common/async.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable, toDisposable } from '../../../base/common/lifecycle.js';
+import { createRequire } from 'module';
 import * as path from '../../../base/common/path.js';
 import { IProcessEnvironment, isLinux, isMacintosh, isWindows } from '../../../base/common/platform.js';
 import { findExecutable } from '../../../base/node/processes.js';
@@ -19,8 +20,20 @@ import { FlowControlConstants, IShellLaunchConfig, ITerminalChildProcess, ITermi
 import { ChildProcessMonitor } from './childProcessMonitor.js';
 import { getShellIntegrationInjection, getWindowsBuildNumber, IShellIntegrationConfigInjection } from './terminalEnvironment.js';
 import { WindowsShellHelper } from './windowsShellHelper.js';
-import { IPty, IPtyForkOptions, IWindowsPtyForkOptions, spawn } from 'node-pty';
+import type { IPty, IPtyForkOptions, IWindowsPtyForkOptions } from 'node-pty';
+import * as nodePty from 'node-pty';
 import { chunkInput } from '../common/terminalProcess.js';
+
+// [VOID] node-pty 1.2.0's pty host never heartbeats on Windows, so a terminal
+// opens but no keystroke reaches the shell. macOS needs 1.2.0 for its fd-leak
+// fix, so Windows selects the `node-pty-win32` npm alias pinned to the last
+// working line instead of downgrading every platform to it. Both modules are
+// required by package.json and shipped by the desktop and remote builds. The
+// alias is loaded only on Windows; 1.1.0's typings are ambient declarations for
+// the name `node-pty`, so use the 1.2.0 module's types for its export shape.
+const spawn: typeof nodePty.spawn = isWindows
+	? (createRequire(import.meta.url)('node-pty-win32') as typeof nodePty).spawn
+	: nodePty.spawn;
 
 const enum ShutdownConstants {
 	/**
@@ -528,11 +541,13 @@ export class TerminalProcess extends Disposable implements ITerminalChildProcess
 	private _doWrite(): void {
 		const object = this._writeQueue.shift()!;
 		this._logService.trace('node-pty.IPty#write', object.data);
-		// [VOID] Writes go through node-pty's own write path. Since node-pty 1.2.0
-		// that path is a direct fs.write()-based stream on the libuv thread pool
-		// with proper EAGAIN and partial-write handling (node-pty#833), so the
-		// macOS socket workaround and the partial-write retry built on top of it
-		// are no longer needed on any platform — see fix/node-pty-fd-leak and #174.
+		// [VOID] Writes go through node-pty's own write path. The installed 1.2.0
+		// writes with fs.write() on the libuv thread pool with EAGAIN and
+		// partial-write handling (node-pty#833), so the macOS socket workaround
+		// and the partial-write retry built on top of it are no longer needed.
+		// Windows uses 1.1.0 (selected at the top of this file), whose Windows
+		// write path is the one that works there; its fd is a console handle, so
+		// an fs.write() workaround must not be applied on that platform.
 		this._ptyProcess!.write(object.data);
 	}
 
