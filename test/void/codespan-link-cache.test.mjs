@@ -215,9 +215,9 @@ describe('codespan link cache', () => {
 
 	// Resolving a codespan is a read. It used to open models from disk to answer the
 	// question — one per file the conversation had ever touched, once per codespan —
-	// and hold each for the session: a TextModel reference, a FileEditorInput2 and an
-	// onDidChangeReadonly listener each. Measured in a thread that reviewed a diff
-	// set: 1445 such listeners of 1837 total, the workspace leak detector firing.
+	// and hold each for the session: a TextModel reference and a load from disk for
+	// every path, including ones that do not exist. (The FileEditorInput2 listeners
+	// measured alongside that load in #205 belong to open editor tabs, not to models.)
 	test('resolving a codespan does not hold a model for the files it searches', async () => {
 		await h.withScenario('codespan-link/no-model-leak', async (s) => {
 			const names = ['a.ts', 'b.ts', 'c.ts']
@@ -253,6 +253,49 @@ describe('codespan link cache', () => {
 
 			h.assertPersistence(`the resolution must not open a model for the ${result.searched} files it searched (opened ${result.openedBySearch})`, result.openedBySearch === 0, { subject: true })
 			h.assertPersistence('control: a model that is asked for is still initialized', result.openedByGetModelSafe === 1, {})
+		})
+	})
+
+	test('resolving a codespan does not drop a model reference another caller holds', async (t) => {
+		await h.withScenario('codespan-link/foreign-model-ref', async (s) => {
+			const name = 'held.ts'
+			writeFileSync(join(s.dirs.workspacePath, name), 'export function someFunction() {}\n')
+
+			const result = await s.page.evaluate(async ({ name }) => {
+				const svc = globalThis.__voidChatThreadService
+				const models = svc._voidModelService
+				const id = svc.state.currentThreadId
+				const base = svc._workspaceContextService.getWorkspace().folders[0].uri
+				const uri = base.with({ path: `${base.path}/${name}` })
+
+				// Another caller holds the service's strong reference for this file
+				// (an editor, a tool, a pending diff). getModelSafe is how a tool call
+				// acquires it, so that is the reference resolution must leave alone.
+				await models.getModelSafe(uri)
+				const heldBefore = models.getModel(uri).model !== null
+				const keyBefore = Object.prototype.hasOwnProperty.call(models._modelRefOfURI, uri.fsPath)
+
+				const original = svc._getAllSeenFileURIs
+				svc._getAllSeenFileURIs = () => [uri]
+				const link = await svc.generateCodespanLink({ codespanStr: 'someFunction', threadId: id })
+				svc._getAllSeenFileURIs = original
+
+				return {
+					heldBefore,
+					keyBefore,
+					heldAfter: models.getModel(uri).model !== null,
+					resolved: link !== null,
+				}
+			}, { name })
+
+			t.diagnostic(`resolved: ${result.resolved}; reference held before: ${result.heldBefore}/${result.keyBefore}; after: ${result.heldAfter}`)
+			assert.ok(result.heldBefore && result.keyBefore, 'fixture: the pre-existing model reference was not held before resolving')
+
+			h.assertPersistence(
+				'the codespan read must not release the strong reference its search did not acquire',
+				result.heldAfter,
+				{ subject: true },
+			)
 		})
 	})
 })

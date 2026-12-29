@@ -113,8 +113,8 @@ export const voidOpenFileFn = (
 	accessor: ReturnType<typeof useAccessor>,
 	range?: [number, number]
 ) => {
-	const commandService = accessor.get('ICommandService')
-	const editorService = accessor.get('ICodeEditorService')
+	const editorService = accessor.get('IEditorService')
+	const codeEditorService = accessor.get('ICodeEditorService')
 
 	// Get editor selection from CodeSelection range
 	let editorSelection = undefined;
@@ -130,13 +130,20 @@ export const voidOpenFileFn = (
 	}
 
 	// open the file
-	commandService.executeCommand('vscode.open', uri).then(() => {
+	// Direct openEditor (rather than `vscode.open`): the command delegates to the
+	// opener service, which passes getFocusedCodeEditor() as the code-navigation
+	// source. Clicking a link element blurs focus, but the editor focus tracker
+	// updates on a later task, so the command can still see the editor as focused
+	// and pin it before opening the link in a new preview tab. Asking the editor
+	// service directly reuses the one preview tab instead of leaving a pinned tab
+	// (and FileEditorInput) per clicked file.
+	editorService.openEditor({ resource: uri }).then(() => {
 
 		// select the text
 		setTimeout(() => {
 			if (!editorSelection) return;
 
-			const editor = editorService.getActiveCodeEditor()
+			const editor = codeEditorService.getActiveCodeEditor()
 			if (!editor) return;
 
 			editor.setSelection(editorSelection)

@@ -31,6 +31,7 @@ import { KeyCode } from '../../../../base/common/keyCodes.js';
 import { ScrollType } from '../../../../editor/common/editorCommon.js';
 import { IVoidModelService } from '../common/voidModelService.js';
 import { IFileService, FileChangeType, FileOperation } from '../../../../platform/files/common/files.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
 
 
 
@@ -107,6 +108,7 @@ export class VoidCommandBarService extends Disposable implements IVoidCommandBar
 	constructor(
 		@IInstantiationService private readonly _instantiationService: IInstantiationService,
 		@ICodeEditorService private readonly _codeEditorService: ICodeEditorService,
+		@IEditorService private readonly _editorService: IEditorService,
 		@IModelService private readonly _modelService: IModelService,
 		@IEditCodeService private readonly _editCodeService: IEditCodeService,
 		@IVoidModelService private readonly _voidModelService: IVoidModelService,
@@ -609,7 +611,7 @@ export class VoidCommandBarService extends Disposable implements IVoidCommandBar
 		const nextURI = this.sortedURIs[idx];
 		if (!nextURI) return;
 
-		// Sync immediately (openCodeEditor's model-change event arrives
+		// Sync immediately (the active editor's model-change event arrives
 		// async — without this a quick approve after navigating still sees
 		// the old file and Next wraps back to index 0).
 		if (this.activeURI?.fsPath !== nextURI.fsPath) {
@@ -621,15 +623,17 @@ export class VoidCommandBarService extends Disposable implements IVoidCommandBar
 		const { model } = await this._voidModelService.getModelSafe(nextURI);
 		if (!model) return;
 
-		// Find an editor to use
-		const editor = this._codeEditorService.getFocusedCodeEditor() ||
-			this._codeEditorService.getActiveCodeEditor();
-		if (!editor) return;
-
-		// Open the URI in the editor
-		await this._codeEditorService.openCodeEditor(
-			{ resource: model.uri, options: { revealIfVisible: true } },
-			editor
+		// Open through the editor service, not code navigation. With
+		// workbench.editor.enablePreviewFromCodeNavigation at its default
+		// (false), code navigation pins the source editor. Calling it with a
+		// source editor here pinned the previous file and opened the next in a
+		// new tab on every step. Each tab is a FileEditorInput2 with an
+		// onDidChangeReadonly listener, so a walk through a large diff set
+		// accumulated one per visited file. Without an explicit source this
+		// opens a preview tab where preview editors are enabled (the default),
+		// which the next step replaces.
+		await this._editorService.openEditor(
+			{ resource: model.uri, options: { revealIfVisible: true } }
 		);
 	}
 

@@ -28,10 +28,14 @@ export const rewriteFileToolCore: ToolDefinitionCore<'rewrite_file'> = {
 		if (!(await ctx.fileService.exists(uri))) {
 			await ctx.fileService.createFile(uri)
 		}
-		await ctx.voidModelService.initializeModel(uri)
 		if (ctx.commandBarService.getStreamState(uri) === 'streaming') {
 			throw new Error(`Another LLM is currently making changes to this file. Please stop streaming for now and ask the user to resume later.`)
 		}
+		// Check the stream state BEFORE initializeModel: initializeModel pins a
+		// strong model reference in voidModelService until the diff lifecycle
+		// releases it, so initializing and then throwing on every blocked edit
+		// would pin that file's model for the window's lifetime.
+		await ctx.voidModelService.initializeModel(uri)
 		await ctx.editCodeService.callBeforeApplyOrEdit(uri)
 
 		ctx.editCodeService.instantlyRewriteFile({ uri, newContent })

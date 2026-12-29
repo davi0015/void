@@ -25,6 +25,7 @@ import { IExtensionTransferService } from '../../../../../../../workbench/contri
 
 import { IInstantiationService } from '../../../../../../../platform/instantiation/common/instantiation.js'
 import { ICodeEditorService } from '../../../../../../../editor/browser/services/codeEditorService.js'
+import { IEditorService } from '../../../../../../../workbench/services/editor/common/editorService.js'
 import { ICommandService } from '../../../../../../../platform/commands/common/commands.js'
 import { IContextKeyService } from '../../../../../../../platform/contextkey/common/contextkey.js'
 import { INotificationService } from '../../../../../../../platform/notification/common/notification.js'
@@ -276,6 +277,7 @@ const getReactAccessor = (accessor: ServicesAccessor) => {
 
 		IInstantiationService: accessor.get(IInstantiationService),
 		ICodeEditorService: accessor.get(ICodeEditorService),
+		IEditorService: accessor.get(IEditorService),
 		ICommandService: accessor.get(ICommandService),
 		IContextKeyService: accessor.get(IContextKeyService),
 		INotificationService: accessor.get(INotificationService),
