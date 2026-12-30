@@ -219,4 +219,71 @@ describe('legacy thread storage compatibility', () => {
 			h.assertAbsent('state.currCheckpointIdx rewritten to disk', !after.includes('currCheckpointIdx'), { subject: true })
 		})
 	})
+
+	test('a legacy key-backed thread still appends, replaces and deletes through the controller', async (t) => {
+		await h.withScenario('legacy-storage/controller-writes', async (s) => {
+			const written = await s.page.evaluate(async () => {
+				const svc = globalThis.__voidChatThreadService
+				const id = svc.state.currentThreadId
+				const asLegacy = { ...svc.state.allThreads[id], messages: [] }
+				delete asLegacy.storeFormatVersion
+				svc._storeThread(id, asLegacy)
+				svc._flushPendingThreadWrites()
+				svc._setState({ allThreads: { ...svc.state.allThreads, [id]: asLegacy } })
+				svc._loadedMessageThreadIds.delete(id)
+				await svc._ensureMessagesLoaded(id)
+
+				const assistant = (text) => ({
+					role: 'assistant', displayContent: text, reasoning: '', anthropicReasoning: null,
+				})
+				const user = (text) => ({
+					role: 'user', content: text, displayContent: text, selections: null,
+					state: { stagingSelections: [], isBeingEdited: false },
+				})
+				const texts = () => (svc.state.allThreads[id]?.messages ?? []).map(m => m.displayContent ?? m.content ?? '')
+
+				await svc._addMessageToThread(id, user('LEGACY-U0'))
+				await svc._addMessageToThread(id, assistant('LEGACY-A1'))
+				await svc._addMessageToThread(id, user('LEGACY-U2'))
+				const appended = texts()
+				const formatAfterAppend = svc.state.allThreads[id].storeFormatVersion
+
+				await svc._replaceMessagesFrom(id, 1, [assistant('LEGACY-A1-EDITED')])
+				const replaced = texts()
+				return { id, appended, replaced, formatAfterAppend }
+			})
+			trace(t, s)
+
+			// Guards: the thread stayed key-backed through writes and the controller
+			// committed both the append and the rewrite.
+			assert.equal(written.formatAfterAppend, undefined, 'the legacy thread was silently converted to a log by a write')
+			assert.deepEqual(written.appended, ['LEGACY-U0', 'LEGACY-A1', 'LEGACY-U2'])
+			assert.deepEqual(written.replaced, ['LEGACY-U0', 'LEGACY-A1-EDITED'])
+
+			await h.sleep(600)
+			assert.deepEqual(
+				s.listKeys(`void.chatMsg.${written.id}.%`).sort(),
+				[`void.chatMsg.${written.id}.0`, `void.chatMsg.${written.id}.1`],
+				'the keys do not hold the appended-then-replaced messages',
+			)
+			assert.ok((s.readKey(`void.chatMsg.${written.id}.0`) ?? '').includes('LEGACY-U0'), 'the first key was lost')
+			assert.ok((s.readKey(`void.chatMsg.${written.id}.1`) ?? '').includes('LEGACY-A1-EDITED'), 'the replacement key was not rewritten')
+			assert.equal(s.readKey(`void.chatMsg.${written.id}.2`), undefined, 'the truncated third key survived')
+
+			// Delete removes both residence and the key-backed log.
+			const deleted = await s.page.evaluate(async (id) => {
+				const svc = globalThis.__voidChatThreadService
+				svc.deleteThread(id)
+				await new Promise(resolve => setTimeout(resolve, 300))
+				return {
+					remainingInState: svc.state.allThreads[id] !== undefined,
+					remainingInMemory: [0, 1, 2].map(n => svc._storageService.get(`void.chatMsg.${id}.${n}`, -1) !== undefined),
+				}
+			}, written.id)
+			assert.equal(deleted.remainingInState, false, 'the deleted legacy thread stayed in state')
+			assert.deepEqual(deleted.remainingInMemory, [false, false, false], 'deleting the legacy thread left message keys behind')
+			await h.sleep(600)
+			assert.deepEqual(s.listKeys(`void.chatMsg.${written.id}.%`), [])
+		})
+	})
 })

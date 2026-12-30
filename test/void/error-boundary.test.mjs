@@ -45,7 +45,11 @@ describe('chat pane error boundary', () => {
 				const svc = globalThis.__voidChatThreadService
 				svc.__boundaryProbeOriginal = svc.getCurrentThread
 				svc.getCurrentThread = () => { throw new Error(probe) }
-				svc._setState({}) // notifies the React bridge
+				// An empty `_setState({})` no longer notifies when nothing changed
+				// (scoped thread notifications only announce real changes). Ask the
+				// React bridge for a render deterministically instead of relying on
+				// an unrelated pending render landing during this window.
+				svc.dangerousSetState({ ...svc.state })
 				const deadline = Date.now() + 10000
 				while (Date.now() < deadline) {
 					if ((document.body?.innerText ?? '').includes(probe)) return true

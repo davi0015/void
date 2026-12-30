@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------*/
 
 import { Disposable } from '../../../../base/common/lifecycle.js';
+import { mainWindow } from '../../../../base/browser/window.js';
 import { registerSingleton, InstantiationType } from '../../../../platform/instantiation/common/extensions.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
@@ -63,8 +64,10 @@ import { RawMCPToolCall } from '../common/mcpServiceTypes.js';
 import { shouldAutoApprove } from '../common/terminalAutoApprove.js';
 import { IMainProcessService } from '../../../../platform/ipc/common/mainProcessService.js';
 import { IChannel } from '../../../../base/parts/ipc/common/ipc.js';
-import { decodeLogAsync, foldRecords, parseWithReviver, THREAD_STORE_FORMAT_LOG } from '../common/threadLog.js';
-import { THREAD_STORE_CHANNEL_NAME, ThreadStoreAppendParams, ThreadStoreReadResult, ThreadStoreTruncateParams, ThreadStoreWriteParams } from '../common/threadStoreTypes.js';
+import { parseWithReviver, THREAD_STORE_FORMAT_LOG } from '../common/threadLog.js';
+import { THREAD_STORE_CHANNEL_NAME } from '../common/threadStoreTypes.js';
+import { ThreadMessageBackend, ThreadMessageConflictError, ThreadMessageController, ThreadMessageSnapshot } from '../common/threadMessageController.js';
+import { ThreadLogMessageBackend } from './threadMessageBackends.js';
 
 
 // related to retrying when LLM message has error
@@ -929,7 +932,7 @@ export interface IChatThreadService {
 
 	// Dev-only: populate the current thread with a large fake conversation
 	// for performance testing.
-	_populateTestThread(turns?: number, toolCallsPerTurn?: number | number[], opts?: { toolBodyRepeats?: number }): void;
+	_populateTestThread(turns?: number, toolCallsPerTurn?: number | number[], opts?: { toolBodyRepeats?: number }): Promise<void>;
 	// Dev-only: simulate a streaming LLM response through the real render
 	// pipeline. Tests streaming perf (issue #3).
 	_simulateStream(opts?: { charsPerChunk?: number, intervalMs?: number, includeReasoning?: boolean, repetitions?: number }): void;
@@ -1371,9 +1374,15 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// Remove all per-thread storage keys before wiping state
 		for (const id of Object.keys(this.state.allThreads)) {
 			this._storageService.remove(THREAD_KEY_PREFIX + id, StorageScope.APPLICATION)
+			this._storageService.remove(USAGE_KEY_PREFIX + id, StorageScope.APPLICATION)
+			const controller = this._messageControllerOf(id)
+			void controller.delete().catch(error => console.error('[thread-reset] message delete failed:', error))
 		}
 		this._storageService.remove(THREAD_INDEX_KEY, StorageScope.APPLICATION)
 		this._storageService.remove(THREAD_STORAGE_KEY, StorageScope.APPLICATION)
+		this._pendingThreadWrites.clear()
+		this._pendingUsageWrites.clear()
+		this._pendingMessageKeyWrites.clear()
 
 		this.state = {
 			allThreads: {},
@@ -1385,6 +1394,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// "nuclear option" for clearing user data, scope-agnostic.
 		for (const k of Object.keys(this._pinnedThreadIdsByWorkspace)) delete this._pinnedThreadIdsByWorkspace[k]
 		this._loadedMessageThreadIds.clear()
+		this._messageControllers.clear()
+		this._messageControllerFormats.clear()
+		this._threadLoads.clear()
 		this._storePinnedThreadIdsByWorkspace()
 		this.openNewThread()
 		this._onDidChangeCurrentThread.fire()
@@ -1460,12 +1472,26 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	// `_pendingMessageKeyWrites`; its messages are appended to
 	// `threads/<id>/messages.jsonl` instead. See the helpers below.
 	private readonly _threadStore: IChannel
+	// One controller per thread owns its resident messages and serializes every read
+	// and write for that thread. `state.allThreads[id].messages` is only the published
+	// snapshot of the controller's last committed state.
+	private readonly _messageControllers = new Map<string, ThreadMessageController>()
+	// The format each controller was built for. A fixture or an explicit migration can
+	// flip a thread between key-backed and log format; the controller must not keep
+	// reading the store it was originally bound to.
+	private readonly _messageControllerFormats = new Map<string, boolean>()
 	// Log loads in flight, so two callers of `_ensureMessagesLoaded` share one read
 	// rather than racing two.
 	private readonly _threadLoads = new Map<string, Promise<void>>()
 	// Bumped by every `switchToThread`, so a switch whose log read resolves late cannot
 	// land on top of a newer one.
 	private _switchGeneration = 0
+	// Bumped by every Stop. A tool call that was awaiting a message commit when the
+	// user stopped must not go on to set running state and execute after the abort.
+	private readonly _abortGenerations = new Map<string, number>()
+	// The stream-state object whose cleanup is currently in progress, so a second Stop
+	// for the same run cannot run the cleanup twice.
+	private readonly _abortingRuns = new Map<string, object>()
 	// Tracks which threads have their messages loaded into memory.
 	// At startup, only metadata is loaded for all threads; messages are
 	// loaded on demand when the user switches to a thread.
@@ -1636,17 +1662,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 	private _storeThread(threadId: string, thread: ThreadType | undefined, updateIndex = false) {
 		if (thread === undefined) {
-			// The format has to be resolved before the pending write is dropped: it is
-			// one of the two places `_isLogThread` can find the thread.
-			const wasLogThread = this._isLogThread(threadId)
 			this._pendingThreadWrites.delete(threadId)
 			this._pendingUsageWrites.delete(threadId)
 			// Remove all storage keys for this thread
 			this._storageService.remove(THREAD_KEY_PREFIX + threadId, StorageScope.APPLICATION)
 			this._storageService.remove(USAGE_KEY_PREFIX + threadId, StorageScope.APPLICATION)
-			// A log thread's messages are one file; the channel deletes it and leaves
-			// the thread's images to the code that owns them.
-			if (wasLogThread) this._logDelete(threadId)
 			// Remove individual message keys (iterate until missing)
 			for (let i = 0; ; i++) {
 				const msgKey = MESSAGE_KEY_PREFIX + threadId + '.' + i
@@ -1705,22 +1725,6 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		this._flushPendingThreadWrites()
 	}
 
-	// ── The message log (S10b) ──────────────────────────────────────────────
-	//
-	// A thread created by this build keeps its messages in a file, and the channel
-	// above owns the file. Three properties matter at the call sites below:
-	//
-	//   - Operations are sent in program order and the channel runs them one at a time
-	//     per thread, so an append issued after a truncation cannot overtake it.
-	//   - Nothing waits for them. A failed write is logged and the session continues
-	//     with the message in memory, exactly as a failed key write did.
-	//   - There is no debounce here, deliberately. A thread's message writes are a
-	//     handful per turn, and a write sitting in the 500 ms window at close is the
-	//     failure mode the storage layer already has.
-	//
-	// A thread's format is a property of the thread, so every decision below is a
-	// branch on `storeFormatVersion` and a key-backed thread behaves exactly as before.
-
 	private _isLogThread(threadId: string): boolean {
 		// `state.allThreads` is the truth for a thread the UI knows about;
 		// `_pendingThreadWrites` covers the gap between `_storeThread(id, thread)` and
@@ -1730,31 +1734,216 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		return thread?.storeFormatVersion === THREAD_STORE_FORMAT_LOG
 	}
 
-	private _logAppend(threadId: string, records: { i: number, m: ChatMessage }[]): void {
-		void this._threadStore.call('append', { threadId, records } satisfies ThreadStoreAppendParams)
-			.catch(error => console.error('[thread-log] append failed:', error))
+	// ── Per-thread message controllers ─────────────────────────────────────
+	//
+	// Every message read and write goes through the thread's controller. The
+	// service treats `thread.messages` as the published result of the last committed
+	// controller state; it never edits that array directly. See
+	// `common/threadMessageController.ts` for the ownership and revision rules.
+
+	private _messageBackendFor(threadId: string): ThreadMessageBackend {
+		return this._isLogThread(threadId)
+			? new ThreadLogMessageBackend(this._threadStore, ChatThreadService._storageReviver)
+			: this._createLegacyMessageBackend(threadId)
 	}
 
-	private _logWriteAll(threadId: string, messages: ChatMessage[]): void {
-		void this._threadStore.call('writeAll', { threadId, messages } satisfies ThreadStoreWriteParams)
-			.catch(error => console.error('[thread-log] rewrite failed:', error))
+	private _messageControllerOf(threadId: string): ThreadMessageController {
+		const isLog = this._isLogThread(threadId)
+		let controller = this._messageControllers.get(threadId)
+		if (controller && this._messageControllerFormats.get(threadId) !== isLog) {
+			this._messageControllers.delete(threadId)
+			controller = undefined
+		}
+		if (!controller) {
+			controller = new ThreadMessageController(threadId, this._messageBackendFor(threadId))
+			this._messageControllers.set(threadId, controller)
+			this._messageControllerFormats.set(threadId, isLog)
+		}
+		return controller
 	}
 
-	private _logTruncate(threadId: string, boundary: number): void {
-		void this._threadStore.call('truncateFrom', { threadId, boundary } satisfies ThreadStoreTruncateParams)
-			.catch(error => console.error('[thread-log] truncate failed:', error))
+	/** A brand-new thread has no log yet; its controller starts as a committed empty state. */
+	private _createEmptyMessageController(threadId: string): ThreadMessageController {
+		const isLog = this._isLogThread(threadId)
+		let controller = this._messageControllers.get(threadId)
+		if (!controller) {
+			controller = new ThreadMessageController(threadId, this._messageBackendFor(threadId), { empty: true })
+			this._messageControllers.set(threadId, controller)
+			this._messageControllerFormats.set(threadId, isLog)
+		}
+		return controller
 	}
 
-	private _logDelete(threadId: string): void {
-		void this._threadStore.call('deleteThread', { threadId })
-			.catch(error => console.error('[thread-log] delete failed:', error))
+	/**
+	 * Key-backed compatibility adapter. New profiles convert these at startup, but a
+	 * failed conversion must remain readable and writable. The old key layout is kept
+	 * verbatim; only the serialization and revision discipline is added.
+	 */
+	private _createLegacyMessageBackend(threadId: string): ThreadMessageBackend {
+		let revision = 0
+		const service = this
+		const prefix = MESSAGE_KEY_PREFIX + threadId + '.'
+		const checkpointPrefix = CHECKPOINT_KEY_PREFIX + threadId + '.'
+		const clearPending = (predicate: (index: number) => boolean) => {
+			for (const key of [...service._pendingMessageKeyWrites.keys()]) {
+				if (!key.startsWith(threadId + '.')) continue
+				const index = Number(key.slice(threadId.length + 1))
+				if (Number.isSafeInteger(index) && predicate(index)) service._pendingMessageKeyWrites.delete(key)
+			}
+		}
+		const removeKeys = (predicate: (index: number) => boolean, includeCheckpoints: boolean) => {
+			for (const key of service._storageService.keys(StorageScope.APPLICATION, StorageTarget.USER)) {
+				const keyPrefix = key.startsWith(prefix) ? prefix : includeCheckpoints && key.startsWith(checkpointPrefix) ? checkpointPrefix : undefined
+				if (!keyPrefix) continue
+				const text = key.slice(keyPrefix.length)
+				if (!/^\d+$/.test(text)) continue
+				const index = Number(text)
+				if (predicate(index)) service._storageService.remove(key, StorageScope.APPLICATION)
+			}
+			clearPending(predicate)
+		}
+		return {
+			read: async (_id, request) => {
+				const full = service._readThread(threadId, true)
+				if (!full) return { exists: false, records: [], revision, complete: true }
+				let records = full.messages.map((m, i) => ({ i, m }))
+				if (request.kind === 'fromIndex') records = records.filter(r => r.i >= request.fromIndex)
+				return {
+					exists: true,
+					records,
+					revision,
+					complete: request.kind === 'all' || (request.kind === 'fromIndex' && request.fromIndex === 0) || request.kind === 'tail',
+					context: { compactionBoundaryIdx: full.compactionBoundaryIdx },
+				}
+			},
+			append: async (_id, records, expectedRevision) => {
+				if (expectedRevision !== undefined && expectedRevision !== revision) return { conflict: true, revision }
+				for (const record of records) {
+					service._storageService.store(
+						prefix + record.i,
+						JSON.stringify(record.m),
+						StorageScope.APPLICATION,
+						StorageTarget.USER,
+					)
+					service._pendingMessageKeyWrites.delete(threadId + '.' + record.i)
+				}
+				return { records: records.length, revision: ++revision }
+			},
+			writeAll: async (_id, messages, expectedRevision) => {
+				if (expectedRevision !== undefined && expectedRevision !== revision) return { conflict: true, revision }
+				removeKeys(() => true, true)
+				for (let i = 0; i < messages.length; i++) {
+					service._storageService.store(prefix + i, JSON.stringify(messages[i]), StorageScope.APPLICATION, StorageTarget.USER)
+				}
+				return { records: messages.length, revision: ++revision }
+			},
+			truncateFrom: async (_id, boundary, expectedRevision) => {
+				if (expectedRevision !== undefined && expectedRevision !== revision) return { conflict: true, revision }
+				removeKeys(index => index >= boundary, false)
+				return { records: 0, revision: ++revision }
+			},
+			replaceFrom: async (_id, boundary, messages, expectedRevision) => {
+				if (expectedRevision !== undefined && expectedRevision !== revision) return { conflict: true, revision }
+				removeKeys(index => index >= boundary, false)
+				for (let n = 0; n < messages.length; n++) {
+					service._storageService.store(prefix + (boundary + n), JSON.stringify(messages[n]), StorageScope.APPLICATION, StorageTarget.USER)
+				}
+				return { records: messages.length, revision: ++revision }
+			},
+			deleteThread: async (_id, expectedRevision) => {
+				if (expectedRevision !== undefined && expectedRevision !== revision) return { conflict: true, revision }
+				removeKeys(() => true, true)
+				return { revision: ++revision }
+			},
+		}
 	}
 
-	// Write an individual message key. Called by _addMessageToThread,
-	// _editMessageInThread, etc.
-	private _storeMessageKey(threadId: string, msgIdx: number, message: ChatMessage) {
+	/** Publish only a controller snapshot that a backend has acknowledged. */
+	private _publishMessageSnapshot(
+		threadId: string,
+		snapshot: ThreadMessageSnapshot,
+		opts?: { touch?: boolean, persistMetadata?: boolean, doNotRefreshMountInfo?: boolean },
+	) {
+		const existing = this.state.allThreads[threadId]
+		if (!existing || snapshot.deleted) return
+
+		let boundaryChanged = false
+		const context = snapshot.context as { compactionBoundaryIdx?: number } | undefined
+		const compactionBoundaryIdx = context?.compactionBoundaryIdx
+		if (compactionBoundaryIdx !== undefined && existing.compactionBoundaryIdx !== compactionBoundaryIdx) {
+			boundaryChanged = true
+		}
+		let title: string | undefined
+		if (existing.storeFormatVersion === THREAD_STORE_FORMAT_LOG && snapshot.loaded) {
+			const derived = ChatThreadService._titleFromMessages(snapshot.messages)
+			if (derived !== undefined && derived !== existing.title) title = derived
+		}
+		const hasMessages = snapshot.messages.length > 0 || existing.messages.length > 0
+		if (!opts?.touch && !boundaryChanged && title === undefined && !hasMessages) return
+
+		const updatedThread: ThreadType = {
+			...existing,
+			messages: snapshot.messages as ChatMessage[],
+			...(opts?.touch ? { lastModified: new Date().toISOString() } : {}),
+			...(compactionBoundaryIdx !== undefined ? { compactionBoundaryIdx } : {}),
+			...(title !== undefined ? { title } : {}),
+		}
+		this._setState({ allThreads: { ...this.state.allThreads, [threadId]: updatedThread } }, opts?.doNotRefreshMountInfo)
+		if (opts?.persistMetadata || title !== undefined || boundaryChanged) {
+			this._storeThread(threadId, updatedThread)
+		}
+	}
+
+	/** Run one controller operation, publishing its committed snapshot or a conflict's reconciled state. */
+	private async _runMessageOperation(
+		threadId: string,
+		operation: (controller: ThreadMessageController) => Promise<ThreadMessageSnapshot>,
+		opts?: { touch?: boolean, persistMetadata?: boolean, doNotRefreshMountInfo?: boolean },
+	): Promise<ThreadMessageSnapshot> {
+		const controller = this._messageControllerOf(threadId)
+		try {
+			const snapshot = await operation(controller)
+			this._publishMessageSnapshot(threadId, snapshot, opts)
+			return snapshot
+		}
+		catch (error) {
+			if (error instanceof ThreadMessageConflictError) {
+				// A conflict reloads the authoritative state inside the controller. Publish
+				// that reconciled snapshot before reporting the failed write.
+				this._publishMessageSnapshot(threadId, error.snapshot)
+			}
+			throw error
+		}
+	}
+
+	private async _appendMessage(threadId: string, message: ChatMessage): Promise<number> {
+		const snapshot = await this._runMessageOperation(threadId, controller => controller.append(message), { touch: true, persistMetadata: true })
+		return snapshot.indices[snapshot.indices.length - 1] ?? -1
+	}
+
+	private async _replaceMessageAt(threadId: string, index: number, message: ChatMessage): Promise<void> {
+		await this._runMessageOperation(threadId, controller => controller.replaceAt(index, message), { touch: true, persistMetadata: true, doNotRefreshMountInfo: true })
+	}
+
+	private async _replaceMessagesFrom(threadId: string, boundary: number, messages: ChatMessage[]): Promise<void> {
+		await this._runMessageOperation(threadId, controller => controller.replaceFrom(boundary, messages), { touch: true, persistMetadata: true })
+	}
+
+	private async _replaceAllMessages(threadId: string, messages: ChatMessage[]): Promise<void> {
+		await this._runMessageOperation(threadId, controller => controller.replaceAll(messages), { touch: true, persistMetadata: true })
+	}
+
+	// Raw legacy-key writer retained for fixtures and direct tooling. Normal message
+	// writes go through the controller; this does not update `thread.messages`.
+	_storeMessageKey(threadId: string, msgIdx: number, message: ChatMessage) {
 		if (this._isLogThread(threadId)) {
-			this._logAppend(threadId, [{ i: msgIdx, m: message }])
+			const controller = this._messageControllerOf(threadId)
+			void controller.replaceAt(msgIdx, message)
+				.then(snapshot => this._publishMessageSnapshot(threadId, snapshot, { touch: true, persistMetadata: true }))
+				.catch(error => {
+					if (error instanceof ThreadMessageConflictError) this._publishMessageSnapshot(threadId, error.snapshot)
+					else console.error('[thread-log] write failed:', error)
+				})
 			return
 		}
 		this._pendingMessageKeyWrites.set(threadId + '.' + msgIdx, message)
@@ -1769,44 +1958,6 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		if (!this._storeThreadFlushScheduler.isScheduled()) {
 			this._storeThreadFlushScheduler.schedule()
 		}
-	}
-
-	// Delete message keys from fromIdx onward (for truncate/rollback).
-	private _deleteMessageKeysFrom(threadId: string, fromIdx: number) {
-		if (this._isLogThread(threadId)) {
-			this._logTruncate(threadId, fromIdx)
-		} else {
-			for (let i = fromIdx; ; i++) {
-				const msgKey = MESSAGE_KEY_PREFIX + threadId + '.' + i
-				if (this._storageService.get(msgKey, StorageScope.APPLICATION) === undefined) break
-				this._storageService.remove(msgKey, StorageScope.APPLICATION)
-			}
-		}
-		// Also remove any pending writes for deleted keys. A log thread has none, but a
-		// thread converted mid-session could still hold keys queued before the switch.
-		for (const k of this._pendingMessageKeyWrites.keys()) {
-			if (k.startsWith(threadId + '.')) {
-				const idx = parseInt(k.slice(threadId.length + 1), 10)
-				if (idx >= fromIdx) this._pendingMessageKeyWrites.delete(k)
-			}
-		}
-	}
-
-	// Write all messages for a thread (used after truncation/mutation
-	// where multiple keys change). Deletes stale keys beyond new length.
-	private _storeAllMessageKeys(threadId: string, messages: ChatMessage[]) {
-		if (this._isLogThread(threadId)) {
-			// The in-memory array is the winning state of the log, so one rewrite is
-			// both the truncation and the append. Used by duplicate and import, which
-			// already hold every message.
-			this._logWriteAll(threadId, messages)
-			return
-		}
-		this._deleteMessageKeysFrom(threadId, messages.length)
-		for (let i = 0; i < messages.length; i++) {
-			this._pendingMessageKeyWrites.set(threadId + '.' + i, messages[i])
-		}
-		this._scheduleThreadFlush()
 	}
 
 	private _flushPendingThreadWrites() {
@@ -2031,7 +2182,15 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 *  `void _ensureMessagesLoaded(id)` keeps its old meaning at the call sites that
 	 *  cannot wait. */
 	private _ensureMessagesLoaded(threadId: string): Promise<void> {
-		if (this._loadedMessageThreadIds.has(threadId)) return Promise.resolve()
+		if (!this.state.allThreads[threadId]) return Promise.resolve()
+		const controller = this._messageControllers.get(threadId)
+		// A thread created in this window has no controller yet but is already known to
+		// be empty. A restored thread is only "loaded" when both the service flag and the
+		// controller agree; removing the flag (as the fixtures and eviction do) forces a
+		// fresh read from the owning store.
+		if (this._loadedMessageThreadIds.has(threadId) && (!controller || controller.snapshot().loaded)) {
+			return Promise.resolve()
+		}
 		const inFlight = this._threadLoads.get(threadId)
 		if (inFlight) return inFlight
 
@@ -2044,84 +2203,21 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	}
 
 	private async _loadMessages(threadId: string): Promise<void> {
-		if (this._loadedMessageThreadIds.has(threadId)) return
 		const existing = this.state.allThreads[threadId]
 		if (!existing) return
-
-		if (existing.storeFormatVersion === THREAD_STORE_FORMAT_LOG) {
-			await this._loadLogMessages(threadId, existing)
-			return
-		}
-
-		const fullThread = this._readThread(threadId, true)
-		if (!fullThread) return
-
-		this._loadedMessageThreadIds.add(threadId)
-
-		// Only trigger a state update if we actually got messages —
-		// avoids a redundant re-render for threads that are genuinely empty
-		if (fullThread.messages.length > 0) {
-			const updatedThread = {
-				...existing,
-				messages: fullThread.messages,
-				// _readThread remaps the boundary for threads that still carry
-				// checkpoint-era gaps and persists the correction. Take that one
-				// field into memory too, or the session keeps using the stale
-				// index while storage holds the corrected one — wrong until the
-				// next restart, which is when it silently becomes right.
-				//
-				// Only this field, deliberately: a wholesale spread of
-				// fullThread would also overwrite in-memory state with the
-				// persisted copy, which can be older than memory whenever a
-				// write is still sitting in the 500ms coalescing window.
-				...(fullThread.compactionBoundaryIdx !== undefined
-					? { compactionBoundaryIdx: fullThread.compactionBoundaryIdx }
-					: {}),
-			}
-			const newThreads = { ...this.state.allThreads, [threadId]: updatedThread }
-			this._setState({ allThreads: newThreads })
-		}
-	}
-
-	private async _loadLogMessages(threadId: string, existing: ThreadType): Promise<void> {
-		const read = await this._threadStore.call('readAll', { threadId }) as ThreadStoreReadResult
+		const controller = this._messageControllerOf(threadId)
+		const wasLoaded = controller.snapshot().loaded
+		const snapshot = wasLoaded ? await controller.reload() : await controller.ensureLoaded(0)
 		// The thread can be deleted while its file is being read. Publishing it again
 		// here would put a deleted thread back into memory.
 		if (!this.state.allThreads[threadId]) return
-
 		this._loadedMessageThreadIds.add(threadId)
-		if (!read.exists) return
-
-		// Parsed here, with the reviver: a message's URIs are stored as plain JSON and only
-		// become `URI` instances where they are revived. The main process cannot do it —
-		// IPC strips the prototype again on the way over — so the store hands over text.
-		// Async: a multi-megabyte log must not block the window (an inbound external
-		// message to an unloaded thread waits on this decode).
-		const decoded = await decodeLogAsync<ChatMessage>(read.text, ChatThreadService._storageReviver)
-		const folded = foldRecords(decoded.records)
-
-		if (folded.gapIndices.length > 0) {
-			// Repacking around the gap is the renumbering the log exists to remove, so
-			// the loss is reported and the rest of the thread opens without it.
-			console.error(`[thread-log] ${threadId}: missing message indices, first ${folded.gapIndices[0]}`)
+		if (snapshot.diagnostics && snapshot.diagnostics.gapIndices.length > 0) {
+			// Repacking around a gap is the renumbering the log exists to remove, so the
+			// loss is reported and the rest of the thread opens without it.
+			console.error(`[thread-log] ${threadId}: missing message indices, first ${snapshot.diagnostics.gapIndices[0]}`)
 		}
-
-		const messages = folded.messages
-		const title = ChatThreadService._titleFromMessages(messages)
-		const titleChanged = title !== undefined && existing.title !== title
-		if (messages.length === 0 && !titleChanged) return
-
-		const updatedThread: ThreadType = {
-			...existing,
-			messages,
-			// A log thread's label cannot be derived from message keys on the next
-			// metadata-only read, so it is written with the thread the first time it is
-			// known. Only the fields the read corrected are taken: the persisted copy can
-			// be older than memory while a write is in flight.
-			...(titleChanged ? { title } : {}),
-		}
-		this._setState({ allThreads: { ...this.state.allThreads, [threadId]: updatedThread } })
-		if (titleChanged) this._storeThread(threadId, updatedThread)
+		this._publishMessageSnapshot(threadId, snapshot)
 	}
 
 	/** The label a metadata-only read derives from a thread's first few messages. */
@@ -2649,7 +2745,8 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// if running now but stream state doesn't indicate it (happens if restart Void), cancel that last tool
 			if (lastMessage && lastMessage.role === 'tool' && lastMessage.type === 'running_now') {
 
-				this._updateLatestTool(threadId, { role: 'tool', type: 'rejected', content: lastMessage.content, id: lastMessage.id, rawParams: lastMessage.rawParams, rawParamsStr: lastMessage.rawParamsStr, result: null, name: lastMessage.name, params: lastMessage.params, mcpServerName: lastMessage.mcpServerName })
+				void this._updateLatestTool(threadId, { role: 'tool', type: 'rejected', content: lastMessage.content, id: lastMessage.id, rawParams: lastMessage.rawParams, rawParamsStr: lastMessage.rawParamsStr, result: null, name: lastMessage.name, params: lastMessage.params, mcpServerName: lastMessage.mcpServerName })
+					.catch(error => console.error('[thread] failed to repair interrupted tool state:', error))
 			}
 
 		}
@@ -2699,6 +2796,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	private readonly _streamTextThrottle = new Map<string, { scheduler: RunOnceScheduler; pending: ThreadStreamState[string] | null }>()
 
 	private _scheduleStreamTextUpdate(threadId: string, state: ThreadStreamState[string]) {
+		// A late token or final callback from a cancelled request must not bring the
+		// streaming state back after Stop cleared it (or after the run moved to tools).
+		if (this.streamState[threadId]?.isRunning !== 'LLM') return
 		let entry = this._streamTextThrottle.get(threadId)
 		if (!entry) {
 			const scheduler = new RunOnceScheduler(() => {
@@ -3146,20 +3246,27 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * we preserve batchIndex/batchSize from the existing row so the UI's (i/N) prefix
 	 * doesn't drop across state transitions (tool_request → running_now → success).
 	 */
-	private _updateLatestTool = (threadId: string, tool: ChatMessage & { role: 'tool' }) => {
-		const messages = this.state.allThreads[threadId]?.messages
-		if (!messages) { this._addMessageToThread(threadId, tool); return }
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const m = messages[i]
-			if (m.role === 'tool' && m.id === tool.id) {
+	private _updateLatestTool = async (threadId: string, tool: ChatMessage & { role: 'tool' }) => {
+		const thread = this.state.allThreads[threadId]
+		if (!thread) return
+		// Updating a row in place is not a change to the transcript's mounted shape.
+		// Refreshing mount info on every tool transition remounted the chat and reset its
+		// scroll position; the old in-place edit deliberately skipped that refresh.
+		const updatingExisting = thread.messages.some(message => message.role === 'tool' && message.id === tool.id)
+		await this._runMessageOperation(
+			threadId,
+			controller => controller.updateLast(
+				message => message.role === 'tool' && message.id === tool.id,
 				// Preserve batch metadata from the pre-added row — the transitional updates
 				// from `_runToolCall` don't know about batchIndex/batchSize.
-				const merged = { batchIndex: m.batchIndex, batchSize: m.batchSize, ...tool } as ChatMessage & { role: 'tool' }
-				this._editMessageInThread(threadId, i, merged)
-				return
-			}
-		}
-		this._addMessageToThread(threadId, tool)
+				message => ({
+					...(message.role === 'tool' ? { batchIndex: message.batchIndex, batchSize: message.batchSize } : {}),
+					...tool,
+				} as ChatMessage & { role: 'tool' }),
+				tool,
+			),
+			{ touch: true, persistMetadata: true, doNotRefreshMountInfo: updatingExisting },
+		)
 	}
 
 	/**
@@ -3199,12 +3306,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		}
 	}
 
-	private _resolvedMergedTool(threadId: string, tool: typeof this._getPendingBatchTools extends (...a: any) => (infer R)[] ? R : never): boolean {
+	private async _resolvedMergedTool(threadId: string, tool: typeof this._getPendingBatchTools extends (...a: any) => (infer R)[] ? R : never): Promise<boolean> {
 		const outcome = this._mergedEditToolOutcomes.get(tool.id)
 		if (outcome === undefined) return false
 		this._mergedEditToolOutcomes.delete(tool.id)
 		if (outcome === 'success') {
-			this._updateLatestTool(threadId, {
+			await this._updateLatestTool(threadId, {
 				role: 'tool', type: 'success',
 				params: { uri: URI.parse(tool.rawParams?.uri ?? ''), edits: [] } as ToolCallParams<'edit_file'>,
 				result: { lintErrors: null } as any,
@@ -3213,7 +3320,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				id: tool.id, rawParams: tool.rawParams, rawParamsStr: tool.rawParamsStr, mcpServerName: tool.mcpServerName,
 			})
 		} else {
-			this._updateLatestTool(threadId, {
+			await this._updateLatestTool(threadId, {
 				role: 'tool', type: 'tool_error',
 				params: { uri: URI.parse(tool.rawParams?.uri ?? ''), edits: [] } as ToolCallParams<'edit_file'>,
 				result: outcome,
@@ -3265,7 +3372,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 			// If this tool was already merged into a prior tool, resolve it
 			// immediately without re-running.
-			if (this._resolvedMergedTool(threadId, next)) continue
+			if (await this._resolvedMergedTool(threadId, next)) continue
 
 			// Merge same-file edit_file calls so all SEARCH/REPLACE blocks run
 			// atomically against the original file content. Without this, the 2nd
@@ -3332,7 +3439,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				if (canFireConcurrently) {
 					try {
 						const validated = this._toolsService.validateParams[next.name](next.rawParams)
-						this._fireConcurrentTool(threadId, { ...next, params: validated })
+						await this._fireConcurrentTool(threadId, { ...next, params: validated })
 						continue // immediately process next tool
 					} catch {
 						// Validation failed — fall through to serial _runToolCall
@@ -3455,7 +3562,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * Default is true because the common case is the user clicking the UI reject button.
 	 * `abortRunning` explicitly passes false.
 	 */
-	rejectLatestToolRequest(threadId: string, resumeAgent: boolean = true) {
+	async rejectLatestToolRequest(threadId: string, resumeAgent: boolean = true): Promise<void> {
 		this._nativeHostService.dismissNotification(`approval:${threadId}`)
 		// Phase E — block user-initiated rejects on read-only foreign threads.
 		// Skip the gate when called as part of `abortRunning` cleanup
@@ -3488,7 +3595,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			const lastMsg = thread.messages[thread.messages.length - 1]
 			if (!(lastMsg.role === 'tool' && lastMsg.type !== 'invalid_params')) return
 			const { name, id, rawParams, rawParamsStr, mcpServerName, params } = lastMsg
-			this._updateLatestTool(threadId, { role: 'tool', type: 'rejected', params, name, content: this.toolErrMsgs.rejected, result: null, id, rawParams, rawParamsStr, mcpServerName })
+			await this._updateLatestTool(threadId, { role: 'tool', type: 'rejected', params, name, content: this.toolErrMsgs.rejected, result: null, id, rawParams, rawParamsStr, mcpServerName })
 			if (!resumeAgent) this._setStreamState(threadId, undefined)
 			return
 		}
@@ -3501,7 +3608,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		for (let i = 0; i < pending.length; i++) {
 			const p = pending[i]
 			const content = i === 0 ? this.toolErrMsgs.rejected : this.toolErrMsgs.rejectedCascade(rejectedCount)
-			this._updateLatestTool(threadId, {
+			await this._updateLatestTool(threadId, {
 				role: 'tool', type: 'rejected',
 				params: p.params, name: p.name, content, result: null,
 				id: p.id, rawParams: p.rawParams, rawParamsStr: p.rawParamsStr, mcpServerName: p.mcpServerName,
@@ -3540,7 +3647,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const tool = pending.find(t => t.id === toolId)
 		if (!tool) return
 
-		this._fireConcurrentTool(threadId, tool)
+		void this._fireConcurrentTool(threadId, tool).catch(error => console.error('[tool] failed to start concurrent tool:', error))
 		this._refreshApprovalOrParkedState(threadId, tool.id)
 	}
 
@@ -3567,10 +3674,22 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * interruptor list ensures abortRunning can cancel all running tools, and
 	 * the agent loop resumes only when all are resolved.
 	 */
-	private _fireConcurrentTool(threadId: string, tool: ToolMessage<ToolName> & { type: 'tool_request' }) {
+	private _fireConcurrentTool(threadId: string, tool: ToolMessage<ToolName> & { type: 'tool_request' }): Promise<void> {
 		const count = (this._concurrentRunningCountOfThreadId.get(threadId) ?? 0) + 1
 		this._concurrentRunningCountOfThreadId.set(threadId, count)
-		this._runConcurrentToolAndCheck(threadId, tool)
+		return new Promise<void>(resolveReady => {
+			let ready = false
+			const markReady = () => {
+				if (ready) return
+				ready = true
+				resolveReady()
+			}
+			void this._runConcurrentToolAndCheck(threadId, tool, markReady)
+				.catch(error => {
+					markReady()
+					console.error('[tool] concurrent tool failed:', error)
+				})
+		})
 	}
 
 	/**
@@ -3578,7 +3697,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * (which has reject-all semantics), this rejects only the specified tool,
 	 * allowing the user to reject one terminal command while approving others.
 	 */
-	rejectToolRequest(threadId: string, toolId: string) {
+	async rejectToolRequest(threadId: string, toolId: string): Promise<void> {
 		if (this._isThreadMutationBlocked(threadId, 'rejectToolRequest')) return
 		if (this.streamState[threadId]?.isRunning !== 'awaiting_user') return
 
@@ -3586,7 +3705,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const tool = pending.find(t => t.id === toolId)
 		if (!tool) return
 
-		this._updateLatestTool(threadId, {
+		await this._updateLatestTool(threadId, {
 			role: 'tool', type: 'rejected',
 			params: tool.params, name: tool.name,
 			content: this.toolErrMsgs.rejected, result: null,
@@ -3602,7 +3721,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	 * Runs a single concurrently-started tool, then checks whether the agent
 	 * loop should resume (all tools resolved) or wait (more pending/running).
 	 */
-	private async _runConcurrentToolAndCheck(threadId: string, tool: ToolMessage<ToolName> & { type: 'tool_request' }) {
+	private async _runConcurrentToolAndCheck(threadId: string, tool: ToolMessage<ToolName> & { type: 'tool_request' }, onStarted?: () => void) {
+		let started = false
+		const markStarted = () => {
+			if (started) return
+			started = true
+			onStarted?.()
+		}
 		try {
 			const { interrupted } = await this._runToolCall(
 				threadId, tool.name, tool.id, tool.mcpServerName,
@@ -3612,6 +3737,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 					rawParamsStr: tool.rawParamsStr,
 					validatedParams: tool.params,
 					isConcurrent: true,
+					onReady: markStarted,
 					onInterruptorReady: (p) => {
 						let interruptors = this._concurrentInterruptorsOfThreadId.get(threadId)
 						if (!interruptors) {
@@ -3623,7 +3749,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				}
 			)
 			if (interrupted) {
-				this._updateLatestTool(threadId, {
+				await this._updateLatestTool(threadId, {
 					role: 'tool', type: 'rejected', name: tool.name, params: tool.params,
 					content: this.toolErrMsgs.interrupted, result: null,
 					id: tool.id, rawParams: tool.rawParams, rawParamsStr: tool.rawParamsStr,
@@ -3631,6 +3757,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				})
 			}
 		} finally {
+			// An early return (a tool that could not start at all) still has to release
+			// the batch loop, which waits only for the running-row transition.
+			markStarted()
 			// Decrement the concurrent running counter
 			const count = (this._concurrentRunningCountOfThreadId.get(threadId) ?? 1) - 1
 			if (count > 0) {
@@ -3740,57 +3869,96 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return // should never happen
 
+		this._abortGenerations.set(threadId, (this._abortGenerations.get(threadId) ?? 0) + 1)
+
 		// Clear any queued approval on abort.
 		this._queuedApprovalOfThreadId.delete(threadId)
 		this._autoApproveRestOfBatchOfThreadId.delete(threadId)
 
-		// add assistant message — unless this 'LLM' state is a compaction, which
-		// streams nothing into the conversation. Stopping a compaction must leave
-		// the thread exactly as it was, not an empty assistant bubble.
-		if (this.streamState[threadId]?.isRunning === 'LLM' && !this.streamState[threadId].compacting) {
-			const { displayContentSoFar, reasoningSoFar, toolCallsSoFar } = this.streamState[threadId].llmInfo
-			this._addMessageToThread(threadId, { role: 'assistant', displayContent: displayContentSoFar, reasoning: reasoningSoFar, anthropicReasoning: null })
-			// For each partially-streamed tool call interrupted mid-flight, add a decorative
-			// "interrupted_streaming_tool" marker. Pre-batch this only handled one tool;
-			// now we iterate the full list so the UI shows all tools the model was planning.
-			for (const tc of toolCallsSoFar) {
-				this._addMessageToThread(threadId, { role: 'interrupted_streaming_tool', name: tc.name, mcpServerName: this._computeMCPServerOfToolName(tc.name) })
+		const running = this.streamState[threadId]
+		if (!running) return
+		// A second Stop while the first is still awaiting persistence is a no-op.
+		if (this._abortingRuns.get(threadId) === running) return
+		this._abortingRuns.set(threadId, running)
+
+		// Take every value the cleanup needs before the state can change. For an LLM run
+		// the stream state is cleared first: a late `onFinalMessage` checks that state
+		// before appending, so clearing after the write would let both the final message
+		// and this interrupted one land. Tool runs keep their state until the rejected
+		// row is committed so message publication cannot auto-repair it into a new
+		// `awaiting_user`/`running_now` state.
+		const llmStop = running.isRunning === 'LLM'
+		const llmInfo = running.isRunning === 'LLM' && !running.compacting
+			? {
+				displayContentSoFar: running.llmInfo.displayContentSoFar,
+				reasoningSoFar: running.llmInfo.reasoningSoFar,
+				toolCallsSoFar: [...running.llmInfo.toolCallsSoFar],
 			}
-		}
-		// add tool that's running
-		else if (this.streamState[threadId]?.isRunning === 'tool') {
-			const { toolName, toolParams, id, content: content_, rawParams, rawParamsStr, mcpServerName } = this.streamState[threadId].toolInfo
-			const content = content_ || this.toolErrMsgs.interrupted
-			this._updateLatestTool(threadId, { role: 'tool', name: toolName, params: toolParams, id, content, rawParams, rawParamsStr, type: 'rejected', result: null, mcpServerName })
-			// A concurrent sibling may still be running while a serial tool holds
-			// the tool state. Stop cancels it too rather than leaving it in flight.
-			await this._interruptConcurrentTools(threadId)
-		}
-		// reject the tool for the user if relevant. `resumeAgent: false` — abortRunning is
-		// a hard stop from the user; we don't want to restart the LLM loop with rejection
-		// feedback (which is what the normal reject-button path does).
-		else if (this.streamState[threadId]?.isRunning === 'awaiting_user') {
-			// Interrupt any concurrently running tools before rejecting pending
-			// ones — otherwise they'd keep running in the background.
-			await this._interruptConcurrentTools(threadId)
-			this.rejectLatestToolRequest(threadId, false)
-		}
-		else if (this.streamState[threadId]?.isRunning === 'waiting_tools') {
-			// Parked on background tools with nothing pending approval —
-			// stop the tools and clear. The generic tail below resets state.
-			await this._interruptConcurrentTools(threadId)
-		}
-		else if (this.streamState[threadId]?.isRunning === 'idle') {
-			// do nothing
+			: undefined
+		const toolInfo = running.isRunning === 'tool' ? { ...running.toolInfo } : undefined
+		const interrupt = running.interrupt
+		const stopEffects = async () => {
+			if (interrupt === undefined || interrupt === 'not_needed') return
+			const fn = await interrupt
+			if (typeof fn === 'function') fn()
 		}
 
-		// interrupt any effects
-		const interrupt = await this.streamState[threadId]?.interrupt
-		if (typeof interrupt === 'function')
-			interrupt()
+		if (llmStop) this._setStreamState(threadId, undefined)
 
-
-		this._setStreamState(threadId, undefined)
+		try {
+			// add assistant message — unless this 'LLM' state is a compaction, which
+			// streams nothing into the conversation. Stopping a compaction must leave
+			// the thread exactly as it was, not an empty assistant bubble.
+			if (llmInfo) {
+				// Stop the provider before persisting, so a chunk arriving during the write
+				// cannot schedule the streaming state back on after it was cleared.
+				await stopEffects()
+				await this._addMessageToThread(threadId, { role: 'assistant', displayContent: llmInfo.displayContentSoFar, reasoning: llmInfo.reasoningSoFar, anthropicReasoning: null })
+				// For each partially-streamed tool call interrupted mid-flight, add a decorative
+				// "interrupted_streaming_tool" marker. Pre-batch this only handled one tool;
+				// now we iterate the full list so the UI shows all tools the model was planning.
+				for (const tc of llmInfo.toolCallsSoFar) {
+					await this._addMessageToThread(threadId, { role: 'interrupted_streaming_tool', name: tc.name, mcpServerName: this._computeMCPServerOfToolName(tc.name) })
+				}
+			}
+			// add tool that's running
+			else if (toolInfo) {
+				const { toolName, toolParams, id, content: content_, rawParams, rawParamsStr, mcpServerName } = toolInfo
+				const content = content_ || this.toolErrMsgs.interrupted
+				await this._updateLatestTool(threadId, { role: 'tool', name: toolName, params: toolParams, id, content, rawParams, rawParamsStr, type: 'rejected', result: null, mcpServerName })
+				// A concurrent sibling may still be running while a serial tool holds
+				// the tool state. Stop cancels it too rather than leaving it in flight.
+				await this._interruptConcurrentTools(threadId)
+				await stopEffects()
+			}
+			// reject the tool for the user if relevant. `resumeAgent: false` — abortRunning is
+			// a hard stop from the user; we don't want to restart the LLM loop with rejection
+			// feedback (which is what the normal reject-button path does).
+			else if (running.isRunning === 'awaiting_user') {
+				// Interrupt any concurrently running tools before rejecting pending
+				// ones — otherwise they'd keep running in the background.
+				await this._interruptConcurrentTools(threadId)
+				await this.rejectLatestToolRequest(threadId, false)
+			}
+			else if (running.isRunning === 'waiting_tools') {
+				// Parked on background tools with nothing pending approval —
+				// stop the tools and clear. The generic tail below resets state.
+				await this._interruptConcurrentTools(threadId)
+				await stopEffects()
+			}
+			else {
+				// idle or a compaction LLM: still cancel any effects.
+				await stopEffects()
+			}
+		} finally {
+			// `rejectLatestToolRequest` already cleared an approval state; an LLM run was
+			// cleared before the write. Only clear a state that is still the one this
+			// abort captured, so a newly started run is never cancelled by the old cleanup.
+			if (!llmStop && this.streamState[threadId] === running) {
+				this._setStreamState(threadId, undefined)
+			}
+			if (this._abortingRuns.get(threadId) === running) this._abortingRuns.delete(threadId)
+		}
 	}
 
 
@@ -3820,12 +3988,17 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		toolName: ToolName,
 		toolId: string,
 		mcpServerName: string | undefined,
-		opts: ({ preapproved: true, unvalidatedToolParams: RawToolParamsObj, validatedParams: ToolCallParams<ToolName>, rawParamsStr?: string } | { preapproved: false, unvalidatedToolParams: RawToolParamsObj, rawParamsStr?: string }) & { isConcurrent?: boolean, onInterruptorReady?: (p: Promise<() => void>) => void },
+		opts: ({ preapproved: true, unvalidatedToolParams: RawToolParamsObj, validatedParams: ToolCallParams<ToolName>, rawParamsStr?: string } | { preapproved: false, unvalidatedToolParams: RawToolParamsObj, rawParamsStr?: string }) & { isConcurrent?: boolean, onInterruptorReady?: (p: Promise<() => void>) => void, onReady?: () => void },
 	): Promise<{ awaitingUserApproval?: boolean, interrupted?: boolean }> => {
 		// Carry the model's original serialized arguments string (when available) into
 		// every tool message we persist. This lets the replay path send byte-identical
 		// tool_calls back to the provider, preserving the prefix cache across turns.
 		const rawParamsStr = opts.rawParamsStr
+		// Stop bumps this per-thread generation. The row transitions below await the
+		// controller, so a Stop can land between the transition and the tool starting;
+		// these checks keep an aborted call from installing running state or executing.
+		const abortGeneration = this._abortGenerations.get(threadId) ?? 0
+		const wasStopped = () => (this._abortGenerations.get(threadId) ?? 0) !== abortGeneration
 
 		// compute these below
 		let toolParams: ToolCallParams<ToolName>
@@ -3863,7 +4036,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			const errorMessage = this.state.allThreads[threadId]?.parentThreadId !== undefined && delegationToolNames.has(toolName)
 				? 'A subagent cannot create subagents. This delegation is one level deep, so do the work in this thread instead of delegating it further.'
 				: `\`${toolName}\` is not available in ${callMode} mode, so it was not run. This thread's valid tool names are: ${availableForMode}. Continue without it, or tell the user what you need done so they can switch modes.`
-			this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: opts.preapproved ? opts.validatedParams : opts.unvalidatedToolParams, result: errorMessage, name: toolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+			await this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: opts.preapproved ? opts.validatedParams : opts.unvalidatedToolParams, result: errorMessage, name: toolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
 			return {}
 		}
 
@@ -3872,7 +4045,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		if (!isBuiltInTool && !isKnownMcpTool) {
 			const validNames = [...builtinToolNames, ...knownMcpToolNames]
 			const errorMessage = `Unknown tool: \`${toolName}\`. This tool is not available in this workspace and will not be retried. Valid tool names are: ${validNames.map(n => `\`${n}\``).join(', ') || '(none)'}. Continue without calling tools, or use one of the valid names above.`
-			this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: opts.preapproved ? opts.validatedParams : opts.unvalidatedToolParams, result: errorMessage, name: toolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+			await this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: opts.preapproved ? opts.validatedParams : opts.unvalidatedToolParams, result: errorMessage, name: toolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
 			this._requestTelemetryService.logTool({
 				phase: 'tool',
 				t: new Date().toISOString(),
@@ -3932,7 +4105,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// Use _updateLatestTool (not _addMessageToThread) so that when this tool was
 				// pre-added as a `tool_request` by the batch processor, we transition that
 				// row in place (preserving batchIndex/batchSize) instead of appending a new one.
-				this._updateLatestTool(threadId, { role: 'tool', type: 'invalid_params', rawParams: opts.unvalidatedToolParams, rawParamsStr, result: null, name: toolName, content: errorMessage, id: toolId, mcpServerName })
+				await this._updateLatestTool(threadId, { role: 'tool', type: 'invalid_params', rawParams: opts.unvalidatedToolParams, rawParamsStr, result: null, name: toolName, content: errorMessage, id: toolId, mcpServerName })
+				if (wasStopped()) {
+					logToolTelemetry('interrupted')
+					return { interrupted: true }
+				}
 				logToolTelemetry('invalid_params', errorMessage.length)
 				return {}
 			}
@@ -3948,7 +4125,12 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 					// pre-added a tool_request with batchIndex/batchSize, and this call now
 					// replaces its placeholder unvalidated params with the validated ones while
 					// preserving the batch metadata.
-				this._updateLatestTool(threadId, { role: 'tool', type: 'tool_request', content: '(Awaiting user permission...)', result: null, name: toolName, params: toolParams, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+				await this._updateLatestTool(threadId, { role: 'tool', type: 'tool_request', content: '(Awaiting user permission...)', result: null, name: toolName, params: toolParams, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+				if (wasStopped()) {
+					await this._updateLatestTool(threadId, { role: 'tool', type: 'rejected', name: toolName, params: toolParams, content: this.toolErrMsgs.interrupted, result: null, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+					logToolTelemetry('interrupted')
+					return { interrupted: true }
+				}
 				// Set the stream state to 'awaiting_user' synchronously with the tool
 				// state transition. Without this, there is a microtask gap between the
 				// tool becoming tool_request and the caller setting 'awaiting_user',
@@ -3971,12 +4153,30 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// 3. call the tool
 		// this._setStreamState(threadId, { isRunning: 'tool' }, 'merge')
 		const runningTool = { role: 'tool', type: 'running_now', name: toolName, params: toolParams, content: '(value not received yet...)', result: null, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName } as const
-		this._updateLatestTool(threadId, runningTool)
+		// The running-row publication below can re-render the sidebar and replace the
+		// composer element. Remember whether focus was in the composer so the async
+		// commit can hand it back to the replacement — otherwise a tool that checks
+		// whether chat had focus before moving it (e.g. opening a terminal) sees a
+		// blurred body and does not restore it.
+		const chatInputBeforeTool = mainWindow.document.activeElement?.closest?.('[data-void-chat-input]') as HTMLElement | null
+		const restoreChatFocusIfReplaced = (previous: HTMLElement | null) => {
+			if (!previous || previous.isConnected) return
+			const active = mainWindow.document.activeElement
+			if (active && active !== mainWindow.document.body) return
+			;(mainWindow.document.querySelector('[data-void-chat-input]') as HTMLElement | null)?.focus()
+		}
+		await this._updateLatestTool(threadId, runningTool)
+		if (wasStopped()) {
+			await this._updateLatestTool(threadId, { role: 'tool', type: 'rejected', name: toolName, params: toolParams, content: this.toolErrMsgs.interrupted, result: null, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+			logToolTelemetry('interrupted')
+			return { interrupted: true }
+		}
 
 
 		let interrupted = false
 		let resolveInterruptor: (r: () => void) => void = () => { }
 		const interruptorPromise = new Promise<() => void>(res => { resolveInterruptor = res })
+		let chatInputDuringTool: HTMLElement | null = null
 		try {
 
 			// set stream state (or delegate to caller for concurrent tools)
@@ -3985,6 +4185,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			} else {
 				this._setStreamState(threadId, { isRunning: 'tool', interrupt: interruptorPromise, toolInfo: { toolName, toolParams, id: toolId, content: 'interrupted...', rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName } })
 			}
+			// The running row is committed. A batch loop waiting to start the next
+			// concurrent tool can now see this one is no longer a tool_request.
+			opts.onReady?.()
 
 			// Yield to the event loop so React can flush the batched state updates
 			// (tool → running_now, isRunning → 'tool') and render the loading
@@ -3992,6 +4195,13 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			// await inside the tool (e.g. voidModelService.initializeModel for a
 			// new file) blocks the render for its full duration.
 			await timeout(0)
+			restoreChatFocusIfReplaced(chatInputBeforeTool)
+			if (wasStopped()) {
+				// The abort may be waiting on this promise after seeing the 'tool' state.
+				resolveInterruptor(() => { })
+				return { interrupted: true }
+			}
+			chatInputDuringTool = mainWindow.document.activeElement?.closest?.('[data-void-chat-input]') as HTMLElement | null
 
 			if (isBuiltInTool) {
 				const { result, interruptTool } = await this._toolsService.callTool[toolName](toolParams as any, threadId, toolId)
@@ -4021,7 +4231,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			if (interrupted) { logToolTelemetry('interrupted'); return { interrupted: true } } // the tool result is added where we interrupt, not here
 
 			const errorMessage = getErrorMessage(error)
-			this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: toolParams, result: errorMessage, name: toolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+			await this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: toolParams, result: errorMessage, name: toolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
 			const reason = classifyToolError(errorMessage)
 			logToolTelemetry('error', errorMessage.length, reason)
 			return {}
@@ -4042,13 +4252,14 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			}
 		} catch (error) {
 			const errorMessage = this.toolErrMsgs.errWhenStringifying(error)
-			this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: toolParams, result: errorMessage, name: toolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+			await this._updateLatestTool(threadId, { role: 'tool', type: 'tool_error', params: toolParams, result: errorMessage, name: toolName, content: errorMessage, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
 			logToolTelemetry('error', errorMessage.length, 'stringify')
 			return {}
 		}
 
 		// 5. add to history and keep going
-		this._updateLatestTool(threadId, { role: 'tool', type: 'success', params: toolParams, result: toolResult, name: toolName, content: toolResultStr, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+		await this._updateLatestTool(threadId, { role: 'tool', type: 'success', params: toolParams, result: toolResult, name: toolName, content: toolResultStr, id: toolId, rawParams: opts.unvalidatedToolParams, rawParamsStr, mcpServerName })
+		restoreChatFocusIfReplaced(chatInputDuringTool)
 		logToolTelemetry('ok', toolResultStr.length)
 		return {}
 	};
@@ -4146,6 +4357,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// fan-out must not become a strip of tabs.
 		this._loadedMessageThreadIds.add(child.id)
 		this._storeThread(child.id, child, true)
+		this._createEmptyMessageController(child.id)
 		this._setState({ allThreads: { ...this.state.allThreads, [child.id]: child } })
 
 		return { childThreadId: child.id, alias: seed.alias, result: this._runChildThread(child.id, task, effort ? { reasoningEffort: effort } : undefined) }
@@ -5389,11 +5601,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 					else {
 						const { error } = llmRes
 						const { displayContentSoFar, reasoningSoFar, toolCallsSoFar } = this.streamState[threadId].llmInfo
-						this._addMessageToThread(threadId, { role: 'assistant', displayContent: displayContentSoFar, reasoning: reasoningSoFar, anthropicReasoning: null })
+						await this._addMessageToThread(threadId, { role: 'assistant', displayContent: displayContentSoFar, reasoning: reasoningSoFar, anthropicReasoning: null })
 						// Record an interrupted-streaming marker for every tool the LLM was
 						// mid-way through emitting. Pre-batch this only handled the first tool.
 						for (const tc of toolCallsSoFar) {
-							this._addMessageToThread(threadId, { role: 'interrupted_streaming_tool', name: tc.name, mcpServerName: this._computeMCPServerOfToolName(tc.name) })
+							await this._addMessageToThread(threadId, { role: 'interrupted_streaming_tool', name: tc.name, mcpServerName: this._computeMCPServerOfToolName(tc.name) })
 						}
 
 						// An overflow the user can act on: say what to do, then the
@@ -5409,7 +5621,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				// llm res success
 				const { toolCalls, info } = llmRes
 
-				this._addMessageToThread(threadId, { role: 'assistant', displayContent: info.fullText, reasoning: info.fullReasoning, anthropicReasoning: info.anthropicReasoning, finishReason: info.finishReason, ...(info.responsesReasoning ? { responsesReasoning: info.responsesReasoning } : {}) })
+				await this._addMessageToThread(threadId, { role: 'assistant', displayContent: info.fullText, reasoning: info.fullReasoning, anthropicReasoning: info.anthropicReasoning, finishReason: info.finishReason, ...(info.responsesReasoning ? { responsesReasoning: info.responsesReasoning } : {}) })
 
 				this._setStreamState(threadId, { isRunning: 'idle', interrupt: 'not_needed' }) // just decorative for clarity
 
@@ -5435,7 +5647,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 						if (isABuiltinToolName(tc.name)) {
 							try { validatedParams = this._toolsService.validateParams[tc.name](tc.rawParams) } catch { /* _runToolCall handles invalid_params */ }
 						}
-						this._addMessageToThread(threadId, {
+						await this._addMessageToThread(threadId, {
 							role: 'tool',
 							type: 'tool_request',
 							content: '(Pending...)',
@@ -5588,37 +5800,6 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			logging: { loggingName: 'Thread Title Generation', loggingExtras: { threadId } },
 		})
 	}
-
-
-
-
-	private _editMessageInThread(threadId: string, messageIdx: number, newMessage: ChatMessage,) {
-		const { allThreads } = this.state
-		const oldThread = allThreads[threadId]
-		if (!oldThread) return // should never happen
-		// update state and store it
-		const updatedThread = {
-			...oldThread,
-			lastModified: new Date().toISOString(),
-			messages: [
-				...oldThread.messages.slice(0, messageIdx),
-				newMessage,
-				...oldThread.messages.slice(messageIdx + 1, Infinity),
-			],
-		}
-		// Write the changed message key
-		this._storeMessageKey(threadId, messageIdx, newMessage)
-		const newThreads = { ...allThreads, [threadId]: updatedThread }
-		this._storeThread(threadId, updatedThread)
-		// doNotRefreshMountInfo: true — editing an existing message doesn't change
-		// whether the thread is mounted, so skip the cascading _setThreadState
-		// call inside _setState that creates a new mount-info promise and fires
-		// a second _onDidChangeCurrentThread event. This cuts the state-update
-		// work in half for every tool state transition (tool_request → running_now
-		// → success), eliminating the ~0.5s render delay on approve.
-		this._setState({ allThreads: newThreads }, true)
-	}
-
 
 
 
@@ -6048,11 +6229,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			role: 'user',
 			content: contentWithVolatile,
 			displayContent: instructions,
-			selections: currSelns,
+			selections: currSelns.map(s => ({ ...s })),
 			state: defaultMessageState,
 			...(rulesChangedBefore ? { rulesChangedBefore: true } : {}),
 		}
-		this._addMessageToThread(threadId, userHistoryElt)
+		const userMessageIdx = await this._addMessageToThread(threadId, userHistoryElt)
 		this._setThreadLastAppliedRules(threadId, currentRulesContent)
 
 		// scroll to bottom
@@ -6098,8 +6279,11 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 				}
 
 				const allDescs = [...cachedDescs, ...(newDescs ? [newDescs] : [])].join('\n\n')
-				userHistoryElt.content = allDescs + '\n\n' + contentWithVolatile
-				this._onDidChangeCurrentThread.fire()
+				await this._replaceMessageAt(threadId, userMessageIdx, {
+					...userHistoryElt,
+					content: allDescs + '\n\n' + contentWithVolatile,
+					selections: currSelns.map(s => ({ ...s })),
+				})
 			}
 		}
 
@@ -6241,13 +6425,17 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 	editUserMessageAndStreamResponse: IChatThreadService['editUserMessageAndStreamResponse'] = async ({ userMessage, messageIdx, threadId }) => {
 		if (this._isThreadMutationBlocked(threadId, 'editUserMessageAndStreamResponse')) return
 
+		await this._ensureMessagesLoaded(threadId)
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return // should never happen
+		const controller = this._messageControllerOf(threadId)
+		const globalIndex = controller.globalIndexAt(messageIdx)
+		if (globalIndex === undefined) return
 
 		// Block editing messages in the compacted region — the LLM no longer
 		// sees their original content (only the summary), so re-sending from
 		// this point would produce degraded results.
-		if (thread.compactionBoundaryIdx !== undefined && messageIdx < thread.compactionBoundaryIdx) return
+		if (thread.compactionBoundaryIdx !== undefined && globalIndex < thread.compactionBoundaryIdx) return
 
 		const editedMessage = thread.messages[messageIdx]
 		if (editedMessage?.role !== 'user') {
@@ -6262,23 +6450,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const slicedMessages = thread.messages.slice(0, messageIdx)
 		const removedMessages = thread.messages.slice(messageIdx)
 		this._forgetFailedCodespanLinksFrom(thread.id, messageIdx)
-		this._deleteMessageKeysFrom(thread.id, messageIdx)
-		const updatedThread = { ...thread, messages: slicedMessages }
-		this._storeThread(thread.id, updatedThread)
-		this._setState({
-			allThreads: {
-				...this.state.allThreads,
-				[thread.id]: updatedThread
-			}
-		})
+		// The prefix and the removal of the old tail are one transactional rewrite.
+		await this._replaceMessagesFrom(thread.id, globalIndex, [])
 
 		// The edited message's images are re-sent (currSelns), so retain them.
 		// Images only in the removed tail are orphaned.
 		const retainedWithEdit: ChatMessage[] = [...slicedMessages, { role: 'user' as const, content: '', displayContent: '', selections: currSelns, state: { stagingSelections: currSelns, isBeingEdited: false } }]
 		this._deleteOrphanedImages(thread.id, removedMessages, retainedWithEdit)
 
-		// re-add the message and stream it
-		this._addUserMessageAndStreamResponse({ userMessage, _chatSelections: currSelns, threadId })
+		// Re-add the edited message and stream it. The send awaits its own append.
+		await this._addUserMessageAndStreamResponse({ userMessage, _chatSelections: currSelns, threadId })
 	}
 
 	// ---------- the rest ----------
@@ -7006,6 +7187,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 			: [...this.state.pinnedThreadIds, newThread.id]
 		this._storeThread(newThread.id, newThread, true)
 		this._loadedMessageThreadIds.add(newThread.id) // new threads start empty — no need to load
+		this._createEmptyMessageController(newThread.id)
 		this._setPinsForCurrentWorkspace(newPinned, { allThreads: newThreads, currentThreadId: newThread.id })
 	}
 
@@ -7018,6 +7200,7 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const newThread = newThreadObject(this._getCurrentWorkspaceIdentity())
 		this._storeThread(newThread.id, newThread, true)
 		this._loadedMessageThreadIds.add(newThread.id) // new threads start empty — no need to load
+		this._createEmptyMessageController(newThread.id)
 		this._setState({ allThreads: { ...this.state.allThreads, [newThread.id]: newThread } })
 		return newThread.id
 	}
@@ -7037,18 +7220,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// no owner, they may be shared with a duplicated thread, and
 		// `thread-storage.md` §1.5 step 4 collects them.
 		if (deletedThread) {
-			// Still loaded first, though the image cleanup no longer needs it:
-			// `_storeThread(id, undefined)` removes message keys by walking up from
-			// index 0 and stops at the first gap, and reading the thread is what
-			// compacts the gaps a checkpoint-era thread still has. Without this the
-			// keys past the gap are orphaned rather than deleted.
-			//
-			// A log thread is skipped: it has no keys to compact, and its file is
-			// removed whole by the channel.
-			if (!this._isLogThread(threadId)) void this._ensureMessagesLoaded(threadId)
 			this._fileService.del(threadImageDir(this._globalStorageHome(), threadId), { recursive: true })
 				.catch(() => { /* no images, or the directory is already gone */ })
 		}
+		// The controller owns the log/keys deletion. Queue it before the map entry is
+		// dropped, but publish the removal from `state` below first: any read that was
+		// already in flight checks `state.allThreads` before publishing and must not
+		// resurrect a thread whose delete was requested.
+		const controller = deletedThread || this._messageControllers.has(threadId)
+			? this._messageControllerOf(threadId)
+			: undefined
 
 		// delete the thread
 		const newThreads = { ...currentThreads };
@@ -7104,6 +7285,16 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 		this._storeThread(threadId, undefined)
 		this._setState({ ...this.state, allThreads: newThreads, pinnedThreadIds: newPinned })
+		if (controller) {
+			void controller.delete()
+				.then(() => {
+					if (this._messageControllers.get(threadId) === controller) {
+						this._messageControllers.delete(threadId)
+						this._messageControllerFormats.delete(threadId)
+					}
+				})
+				.catch(error => console.error('[thread-log] delete failed:', error))
+		}
 	}
 
 	async duplicateThread(threadId: string): Promise<string | undefined> {
@@ -7121,29 +7312,32 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// deleted with the source — give the copy its own bytes, exactly as
 		// `copyThreadToCurrentWorkspace` does.
 		await this._copyOwnedImages(threadId, newThread.id, newThread.messages)
-		const newThreads = {
-			...currentThreads,
-			[newThread.id]: newThread,
-		}
 		// Pin the duplicate right after the original, so the new tab appears
 		// next to the source tab (natural position). Fall back to append if
 		// the source isn't pinned in this workspace. The duplicate inherits
 		// `workspaceUri` from the source — if the source was foreign here,
 		// the duplicate is foreign too (read-only); user can Move via commit
 		// 4 if they want to claim it.
+		this._storeThread(newThread.id, newThread, true)
+		this._createEmptyMessageController(newThread.id)
+		try {
+			await this._replaceAllMessages(newThread.id, newThread.messages)
+		}
+		catch (error) {
+			this._messageControllers.delete(newThread.id)
+			this._messageControllerFormats.delete(newThread.id)
+			this._storeThread(newThread.id, undefined)
+			throw error
+		}
+		this._loadedMessageThreadIds.add(newThread.id) // duplicated thread already has messages in memory
+		// Both the map and the pins are read after the await: a concurrent message,
+		// stream commit or tab operation during the image copy and log write must
+		// survive, so the new thread is added to the state that exists now.
 		const srcIdx = this.state.pinnedThreadIds.indexOf(threadId)
 		const newPinned = [...this.state.pinnedThreadIds]
 		if (srcIdx === -1) newPinned.push(newThread.id)
 		else newPinned.splice(srcIdx + 1, 0, newThread.id)
-
-		this._storeThread(newThread.id, newThread, true)
-		// The copy's messages need their own keys. `_storeThread` persists only
-		// metadata — messages live under `void.chatMsg.*` — so without this the
-		// duplicate reads back empty after a restart, and the images `_copyOwnedImages`
-		// just wrote for it are files nothing will ever reference again.
-		this._storeAllMessageKeys(newThread.id, newThread.messages)
-		this._loadedMessageThreadIds.add(newThread.id) // duplicated thread already has messages in memory
-		this._setPinsForCurrentWorkspace(newPinned, { allThreads: newThreads })
+		this._setPinsForCurrentWorkspace(newPinned, { allThreads: { ...this.state.allThreads, [newThread.id]: newThread } })
 		return newThread.id
 	}
 
@@ -7191,12 +7385,17 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		// source. Give the copy its own bytes before anything is persisted.
 		await this._copyOwnedImages(threadId, newId, cloned.messages)
 
-		const newThreads = { ...this.state.allThreads, [newId]: cloned }
-		// Store the thread before its messages: `_storeAllMessageKeys` decides the store
-		// from the thread, and for an id the state has not published yet the pending
-		// write is the only place it can be found.
 		this._storeThread(newId, cloned, true)
-		this._storeAllMessageKeys(newId, cloned.messages)
+		this._createEmptyMessageController(newId)
+		try {
+			await this._replaceAllMessages(newId, cloned.messages)
+		}
+		catch (error) {
+			this._messageControllers.delete(newId)
+			this._messageControllerFormats.delete(newId)
+			this._storeThread(newId, undefined)
+			throw error
+		}
 		this._loadedMessageThreadIds.add(newId) // cloned thread already has messages in memory
 		// Drop in-memory telemetry mirrors for the new id (defensive — should
 		// be empty since the id is fresh, but keeps the maps strictly
@@ -7206,7 +7405,10 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		delete this.latestCompactionOfThreadId[newId]
 		delete this.cumulativeCompactionThisThreadOfThreadId[newId]
 
-		this._setState({ allThreads: newThreads })
+		// Read the map after the awaits: concurrent message commits or tab changes
+		// during the image copy and log write belong to the state, not to the snapshot
+		// that existed when the copy started.
+		this._setState({ allThreads: { ...this.state.allThreads, [newId]: cloned } })
 		// Use switchToThread so the auto-pin + last-active update flows
 		// through the established channels rather than open-coding them.
 		await this.switchToThread(newId)
@@ -7468,23 +7670,9 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		}
 	}
 
-	private _addMessageToThread(threadId: string, message: ChatMessage) {
-		const { allThreads } = this.state
-		const oldThread = allThreads[threadId]
-		if (!oldThread) return // should never happen
-		const msgIdx = oldThread.messages.length
-		const updatedThread = {
-			...oldThread,
-			lastModified: new Date().toISOString(),
-			messages: [...oldThread.messages, message],
-		}
-		const newThreads = { ...allThreads, [threadId]: updatedThread }
-		// Write individual key for the new message + mark blob for
-		// re-serialization. The blob is the fast-read cache; the
-		// individual key is for crash recovery.
-		this._storeMessageKey(threadId, msgIdx, message)
-		this._storeThread(threadId, updatedThread)
-		this._setState({ allThreads: newThreads })
+	private async _addMessageToThread(threadId: string, message: ChatMessage): Promise<number> {
+		if (!this.state.allThreads[threadId]) return -1
+		return this._appendMessage(threadId, message)
 	}
 
 	// sets the currently selected message (must be undefined if no message is selected)
@@ -7574,33 +7762,25 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 
 	// set message.state
 	private _setCurrentMessageState(state: Partial<UserMessageState>, messageIdx: number): void {
-
 		const threadId = this.state.currentThreadId
-		const thread = this.state.allThreads[threadId]
-		if (!thread) return
+		if (!this.state.allThreads[threadId]) return
+		void this._setCurrentMessageStateAsync(threadId, state, messageIdx)
+			.catch(error => console.error('[thread] set message state failed:', error))
+	}
 
-		const newMessages = thread.messages.map((m, i) =>
-			i === messageIdx && m.role === 'user' ? {
-				...m,
-				state: {
-					...m.state,
-					...state
-				},
-			} : m
+	private async _setCurrentMessageStateAsync(threadId: string, state: Partial<UserMessageState>, messageIdx: number): Promise<void> {
+		await this._ensureMessagesLoaded(threadId)
+		if (!this.state.allThreads[threadId]) return
+		const controller = this._messageControllerOf(threadId)
+		const globalIndex = controller.globalIndexAt(messageIdx)
+		if (globalIndex === undefined) return
+		await this._runMessageOperation(
+			threadId,
+			controller => controller.updateAt(globalIndex, message => message.role === 'user'
+				? { ...message, state: { ...message.state, ...state } }
+				: message),
+			{ persistMetadata: true },
 		)
-		// Only the one changed message needs a new key
-		this._storeMessageKey(threadId, messageIdx, newMessages[messageIdx])
-		this._storeThread(threadId, { ...thread, messages: newMessages })
-		this._setState({
-			allThreads: {
-				...this.state.allThreads,
-				[threadId]: {
-					...thread,
-					messages: newMessages
-				}
-			}
-		})
-
 	}
 
 	// set thread.state
@@ -8085,22 +8265,20 @@ class ChatThreadService extends Disposable implements IChatThreadService {
 		const threadId = this.state.currentThreadId
 		if (!this.state.allThreads[threadId]) return
 		runSimulatedStream(threadId, {
-			addMessage: (id, msg) => this._addMessageToThread(id, msg),
+			addMessage: (id, msg) => { void this._addMessageToThread(id, msg).catch(error => console.error('[simulate-stream] append failed:', error)) },
 			setStreamState: (id, s) => this._setStreamState(id, s),
 			scheduleStreamTextUpdate: (id, s) => this._scheduleStreamTextUpdate(id, s),
 		}, opts)
 	}
 
-	_populateTestThread(turns: number = 15, toolCallsPerTurn: number | number[] = 0, opts?: { toolBodyRepeats?: number }): void {
+	async _populateTestThread(turns: number = 15, toolCallsPerTurn: number | number[] = 0, opts?: { toolBodyRepeats?: number }): Promise<void> {
 		const threadId = this.state.currentThreadId
 		const thread = this.state.allThreads[threadId]
 		if (!thread) return
 
 		const messages = buildTestMessages(turns, toolCallsPerTurn, opts)
-		const updatedThread = { ...thread, lastModified: new Date().toISOString(), messages }
-		const newThreads = { ...this.state.allThreads, [threadId]: updatedThread }
-		this._storeThread(threadId, updatedThread)
-		this._setState({ allThreads: newThreads })
+		await this._replaceAllMessages(threadId, messages)
+		this._loadedMessageThreadIds.add(threadId)
 		console.log(`[test] Populated thread ${threadId} with ${turns} turns, ${messages.length} messages. Approx chars: ${JSON.stringify(messages).length}`)
 	}
 

@@ -121,7 +121,28 @@ const readChat = (page, threadIds = []) => page.evaluate((ids) => {
 	}
 }, threadIds)
 
-const switchTo = (page, threadId) => page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), threadId)
+const switchTo = (page, threadId) => page.evaluate(async (id) => {
+	const chat = globalThis.__voidChatThreadService
+	const settings = chat._settingsService
+	let lastChange = Date.now()
+	const subscription = settings.onDidChangeState(() => { lastChange = Date.now() })
+	try {
+		await chat.switchToThread(id)
+		// A switch starts settings writes fire-and-forget, and each write's storage
+		// echo reloads the setting later. Message seeding now waits for a storage
+		// acknowledgement, so the test pick can land between those two. The real
+		// picker goes through the settings service and its merge; this simulated
+		// pick mutates the field directly, so wait until writes and their change
+		// events have been quiet before returning.
+		const deadline = Date.now() + 4000
+		while (Date.now() < deadline) {
+			if ((settings._writesInFlight ?? 0) === 0 && Date.now() - lastChange >= 400) break
+			await new Promise(r => setTimeout(r, 25))
+		}
+	} finally {
+		subscription.dispose()
+	}
+}, threadId)
 const createThread = (page) => page.evaluate(() => globalThis.__voidChatThreadService.createThread())
 
 /**
@@ -266,12 +287,9 @@ describe('model selection per thread', () => {
 
 			// It shows x; a second thread is opened and y is chosen there.
 			await page.evaluate((sel) => { globalThis.__voidChatThreadService._settingsService.state.modelSelectionOfFeature['Chat'] = sel }, x)
-			await page.evaluate(async (sel) => {
-				const chat = globalThis.__voidChatThreadService
-				const id = chat.createThread()
-				await chat.switchToThread(id)
-				chat._settingsService.state.modelSelectionOfFeature['Chat'] = sel
-			}, y)
+			const secondThread = await createThread(page)
+			await switchTo(page, secondThread)
+			await setChatModel(page, y)
 			assert.deepEqual(
 				await page.evaluate(() => globalThis.__voidChatThreadService._settingsService.state.modelSelectionOfFeature['Chat']),
 				y,
@@ -279,7 +297,7 @@ describe('model selection per thread', () => {
 			)
 
 			// Coming back must ask for the model this thread was showing.
-			await page.evaluate((id) => globalThis.__voidChatThreadService.switchToThread(id), ids.current)
+			await switchTo(page, ids.current)
 			const subject = await page.evaluate((id) => {
 				const st = globalThis.__voidChatThreadService._settingsService
 				return {

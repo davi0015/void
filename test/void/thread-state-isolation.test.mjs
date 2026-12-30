@@ -52,7 +52,7 @@ describe('thread state isolation', () => {
 				const d = svc.onDidChangeCurrentThread(() => { fires++ })
 				const before = svc.state.allThreads[currentId]
 				const beforeMessages = before.messages.length
-				svc._addMessageToThread(otherId, msg)
+				await svc._addMessageToThread(otherId, msg)
 				const after = svc.state.allThreads[currentId]
 				const other = svc.state.allThreads[otherId]
 				d.dispose()
@@ -80,14 +80,14 @@ describe('thread state isolation', () => {
 			await h.ensureModelSelection(s.page)
 			await h.stubLLM(s.page, 'ok')
 
-			const result = await s.page.evaluate((msg) => {
+			const result = await s.page.evaluate(async (msg) => {
 				const svc = globalThis.__voidChatThreadService
 				const currentId = svc.state.currentThreadId
 				let fires = 0
 				const d = svc.onDidChangeCurrentThread(() => { fires++ })
 				const before = svc.state.allThreads[currentId]
 				const beforeMounted = before.state.mountedInfo
-				svc._addMessageToThread(currentId, msg)
+				await svc._addMessageToThread(currentId, msg)
 				const after = svc.state.allThreads[currentId]
 				d.dispose()
 				return {
@@ -164,7 +164,7 @@ describe('thread state isolation', () => {
 				const dThread = svc.onDidChangeThread(e => { threadFires.push(e.threadId) })
 				const beforeParent = svc.state.allThreads[parentId]
 				const beforeChildMessages = svc.state.allThreads[childId].messages.length
-				svc._addMessageToThread(childId, msg)
+				await svc._addMessageToThread(childId, msg)
 				const afterParent = svc.state.allThreads[parentId]
 				const afterChildMessages = svc.state.allThreads[childId].messages.length
 				dWindow.dispose()

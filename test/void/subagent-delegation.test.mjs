@@ -1390,12 +1390,12 @@ describe('subagent delegation', () => {
 			const out = await s.page.evaluate(async ({ parentId, existingId }) => {
 				const svc = globalThis.__voidChatThreadService
 				svc._setStreamState(parentId, { isRunning: 'idle', interrupt: 'not_needed' })
-				const add = (name, id, rawParams) => svc._addMessageToThread(parentId, {
+				const add = async (name, id, rawParams) => svc._addMessageToThread(parentId, {
 					role: 'tool', type: 'tool_request', content: '(Pending...)', result: null,
 					name, params: rawParams, rawParamsStr: JSON.stringify(rawParams), id, rawParams,
 				})
-				add('collect_subagent', 'call-batch-collect', { children: [existingId], timeout_seconds: 60 })
-				add('run_subagent', 'call-batch-spawn', { alias: 'newbie', task: 'TASK-NEW' })
+				await add('collect_subagent', 'call-batch-collect', { children: [existingId], timeout_seconds: 60 })
+				await add('run_subagent', 'call-batch-spawn', { alias: 'newbie', task: 'TASK-NEW' })
 				// The real loop awaits this. On unpatched code it blocks on the collect,
 				// so the spawn behind it is never reached.
 				void svc._tryDrainPendingBatch(parentId)
@@ -1450,16 +1450,16 @@ describe('subagent delegation', () => {
 			await s.page.evaluate(async ({ parentId, existingId }) => {
 				const svc = globalThis.__voidChatThreadService
 				svc._setStreamState(parentId, { isRunning: 'idle', interrupt: 'not_needed' })
-				const add = (id) => {
+				const add = async (id) => {
 					const rawParams = { children: [existingId], timeout_seconds: 60 }
-					svc._addMessageToThread(parentId, {
+					await svc._addMessageToThread(parentId, {
 						role: 'tool', type: 'tool_request', content: '(Pending...)', result: null,
 						name: 'collect_subagent', params: { children: [existingId], timeoutSeconds: 60 },
 						rawParams, rawParamsStr: JSON.stringify(rawParams), id,
 					})
 				}
-				add('call-batch-stop-1')
-				add('call-batch-stop-2')
+				await add('call-batch-stop-1')
+				await add('call-batch-stop-2')
 				void svc._tryDrainPendingBatch(parentId)
 			}, { parentId: parent.id, existingId: existing })
 
