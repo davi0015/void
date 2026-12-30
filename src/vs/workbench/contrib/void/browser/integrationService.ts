@@ -465,10 +465,7 @@ class IntegrationService extends Disposable implements IIntegrationService {
 		// a human-readable label for the anchor message the proxy will post
 		let title: string | undefined = thread.customTitle?.trim() || undefined
 		if (title === undefined) {
-			const withMessages = this._chatThreadService.getThreadWithMessages(thread.id)
-			const firstUser = withMessages?.messages.find(m => m.role === 'user')
-			if (firstUser && firstUser.role === 'user' && firstUser.displayContent.trim() !== '')
-				title = firstUser.displayContent.slice(0, 80)
+			title = thread.title?.trim().slice(0, 80) || undefined
 		}
 
 		this._postOutbound({
@@ -742,6 +739,7 @@ class IntegrationService extends Disposable implements IIntegrationService {
 		const thread = this._chatThreadService.state.allThreads[threadId]
 		const custom = thread?.customTitle?.trim()
 		if (custom) return custom
+		if (thread?.title?.trim()) return thread.title.trim().slice(0, 80)
 		const withMessages = this._chatThreadService.getThreadWithMessages(threadId)
 		const firstUser = withMessages?.messages.find(m => m.role === 'user')
 		if (firstUser && firstUser.role === 'user' && firstUser.displayContent.trim() !== '')

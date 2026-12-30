@@ -33,11 +33,15 @@ export const threadLabelOf = (thread: {
 	// fallbacks: a child's task is usually a paragraph, and a tab is ~110px wide.
 	if (thread.alias) return thread.alias
 
+	// `title` is the persisted/cached first user message. With tail-only loading
+	// `messages` may start much later in the conversation, so it must not rename the
+	// thread to whichever question happens to sit at the top of the current window.
+	if (thread.title) return thread.title
+
 	const firstUser = thread.messages?.find(m => m.role === 'user')
 	if (firstUser?.displayContent) return firstUser.displayContent
 
-	// Messages not loaded (lazy loading) — the ephemeral title is all there is.
-	return thread.title || 'New Chat'
+	return 'New Chat'
 }
 
 

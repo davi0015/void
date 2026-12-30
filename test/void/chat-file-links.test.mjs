@@ -93,7 +93,10 @@ describe('chat and tool file links', () => {
 					}
 					return m
 				})
-				svc._setState({ allThreads: { ...svc.state.allThreads, [id]: { ...thread, messages } } })
+				const messageWindow = thread.messageWindow
+					? { ...thread.messageWindow, messages: thread.messageWindow.indices.map(i => messages[i]) }
+					: undefined
+				svc._setState({ allThreads: { ...svc.state.allThreads, [id]: { ...thread, messages, ...(messageWindow ? { messageWindow } : {}) } } })
 			})
 
 			const linksReady = await waitUntil(() => page.evaluate(() => {

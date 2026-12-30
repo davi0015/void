@@ -406,11 +406,16 @@ const PastThreadElement = ({ pastThread, idx, hoveredIdx, setHoveredIdx, isRunni
 	// ephemeral metadata title is the last fallback rather than the first.
 	const firstMsg = threadLabelOf(pastThread)
 
-	// With lazy loading, non-active threads have messages: []. Don't show
-	// a misleading "0" — hide the count until messages are loaded.
-	const numMessages = pastThread.messages.length > 0
-		? pastThread.messages.filter((msg) => msg.role === 'assistant' || msg.role === 'user').length
-		: null;
+	// A tail window is not a count of the whole conversation. Only a complete
+	// window (or the full array for a manually-built/test thread) can show a total.
+	const window = pastThread.messageWindow
+	const numMessages = window
+		? window.complete
+			? window.messages.filter((msg) => msg.role === 'assistant' || msg.role === 'user').length
+			: null
+		: pastThread.messages.length > 0
+			? pastThread.messages.filter((msg) => msg.role === 'assistant' || msg.role === 'user').length
+			: null;
 
 	const detailsHTML = <span
 	// data-tooltip-id='void-tooltip'
@@ -1225,10 +1230,7 @@ export const SidebarThreadTabs = React.memo(() => {
 			{dragSource ? (() => {
 				const t = allThreads[dragSource]
 				if (!t) return null
-				const customTitle = t.customTitle?.trim()
-				const firstUser = t.messages.find(m => m.role === 'user')
-				const firstMsgLabel = firstUser && firstUser.role === 'user' && firstUser.displayContent ? firstUser.displayContent : (t.title || 'New Chat')
-				const ghostLabel = customTitle || firstMsgLabel
+				const ghostLabel = threadLabelOf(t)
 				return (
 					<div
 						ref={ghostElRef}

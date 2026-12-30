@@ -2706,7 +2706,14 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 	const commandService = accessor.get('ICommandService')
 	const chatThreadsService = accessor.get('IChatThreadService')
 	const currentWorkspaceUri = useCurrentWorkspaceUri()
-	const previousMessages = thread?.messages ?? []
+	// The service publishes a bounded transcript window for long threads. Fall
+	// back to `messages` for hand-built state/tests and for new empty threads
+	// whose window has not been published yet.
+	const messageWindow = thread?.messageWindow
+	const previousMessages = messageWindow?.messages ?? thread?.messages ?? []
+	const messageIndices = messageWindow?.indices ?? previousMessages.map((_, i) => i)
+	const messageWindowHasOlder = messageWindow?.hasOlder ?? false
+	const messageWindowLoadingOlder = messageWindow?.loadingOlder ?? false
 	// Phase E commit 4 — propagated to each user-message bubble so the in-
 	// bubble pencil and click-to-edit path agree with the input-area gating
 	// in `SidebarChat`. Computed here (rather than in `_ChatBubble`) to
@@ -2733,13 +2740,31 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		let earliest: number | undefined
 		for (let i = previousMessages.length - 1; i >= 0; i--) {
 			const m = previousMessages[i]
-			if (m.role === 'tool' && m.type === 'tool_request') earliest = i
+			if (m.role === 'tool' && m.type === 'tool_request') earliest = messageIndices[i] ?? i
 			else break
 		}
 		return earliest
-	}, [previousMessages])
+	}, [previousMessages, messageIndices])
 
 	const scrollToBottomCb = useCallback(() => scrollToBottom(scrollContainerRef), [scrollContainerRef])
+
+	// Older history is read by the thread's controller on demand. The DOM's own
+	// virtualization still mounts only nearby messages; this ref is about the
+	// service window, not the mounted slice.
+	const loadingOlderRef = useRef(false)
+	const hasOlderRef = useRef(messageWindowHasOlder)
+	hasOlderRef.current = messageWindowHasOlder
+	const loadOlderMessages = useCallback(async () => {
+		if (loadingOlderRef.current || !hasOlderRef.current) return
+		loadingOlderRef.current = true
+		try {
+			await chatThreadsService.loadOlderMessages(threadId)
+		} catch (error) {
+			console.error('[thread] older message page failed:', error)
+		} finally {
+			loadingOlderRef.current = false
+		}
+	}, [chatThreadsService, threadId])
 
 	// --- E9: Wrapper-spacer virtualization ---
 	// Messages render inside a wrapper div (spacerRef) whose height is
@@ -2748,10 +2773,45 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 	// the wrapper height and scrollTop in the correct order to prevent
 	// the browser from clamping scrollTop during the transition.
 	const totalCount = previousMessages.length
-	const [mountStart, setMountStart] = useState(Math.max(0, totalCount - 1))
-
-	const mountStartRef = useRef(mountStart)
-	mountStartRef.current = mountStart
+	// Mount by durable global index, not array position. Prepending an older page
+	// then keeps the same messages mounted and lets scroll anchoring hold the
+	// reader's place while the new page is rendered above.
+	const [mountStartState, setMountStartState] = useState<number | null>(null)
+	const windowIndicesRef = useRef(messageIndices)
+	windowIndicesRef.current = messageIndices
+	const positionAtOrAfter = (indices: readonly number[], target: number): number => {
+		let low = 0
+		let high = indices.length
+		while (low < high) {
+			const mid = (low + high) >>> 1
+			if (mid < indices.length && indices[mid] < target) low = mid + 1
+			else high = mid
+		}
+		return indices.length === 0 ? 0 : Math.min(low, indices.length - 1)
+	}
+	const defaultMountStart = messageIndices.length > 0 ? messageIndices[messageIndices.length - 1] : 0
+	const resolvedMountStart = mountStartState ?? defaultMountStart
+	const mountStartPos = positionAtOrAfter(messageIndices, resolvedMountStart)
+	const mountStart = messageIndices[mountStartPos] ?? resolvedMountStart
+	const setMountStartByPositions = useCallback((updater: (position: number) => number) => {
+		setMountStartState(previous => {
+			const indices = windowIndicesRef.current
+			if (indices.length === 0) return null
+			const target = previous ?? indices[indices.length - 1]
+			let low = 0
+			let high = indices.length
+			while (low < high) {
+				const mid = (low + high) >>> 1
+				if (mid < indices.length && indices[mid] < target) low = mid + 1
+				else high = mid
+			}
+			const current = Math.min(low, indices.length - 1)
+			const next = Math.max(0, Math.min(indices.length - 1, updater(current)))
+			return indices[next]
+		})
+	}, [])
+	const mountStartPosRef = useRef(mountStartPos)
+	mountStartPosRef.current = mountStartPos
 	const totalCountRef = useRef(totalCount)
 	totalCountRef.current = totalCount
 
@@ -2797,8 +2857,8 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		}
 		slot.count++
 		if (slot.count !== 3) return
-		const mounted = totalCountRef.current - mountStartRef.current
-		console.log(`[void-scroll-trace] kind=${kind} n=${slot.count} contentH=${contentEl.offsetHeight} target=${scrollEl.clientHeight * VIEWPORT_FILL_FACTOR} mountStart=${mountStartRef.current} mounted=${mounted} total=${totalCountRef.current} children=${contentEl.children.length} scrollTop=${Math.round(scrollEl.scrollTop)} scrollH=${scrollEl.scrollHeight} clientH=${scrollEl.clientHeight} pinned=${isAtBottomRef.current}`)
+		const mounted = totalCountRef.current - mountStartPosRef.current
+		console.log(`[void-scroll-trace] kind=${kind} n=${slot.count} contentH=${contentEl.offsetHeight} target=${scrollEl.clientHeight * VIEWPORT_FILL_FACTOR} mountStartPos=${mountStartPosRef.current} mounted=${mounted} total=${totalCountRef.current} children=${contentEl.children.length} scrollTop=${Math.round(scrollEl.scrollTop)} scrollH=${scrollEl.scrollHeight} clientH=${scrollEl.clientHeight} pinned=${isAtBottomRef.current}`)
 	}, [])
 	const anchorRef = useRef<{ el: Element, top: number, scrollTop: number } | null>(null)
 	const captureAnchor = useCallback((scrollEl: HTMLElement) => {
@@ -2840,7 +2900,7 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 
 	const getAvgHeight = useCallback(() => {
 		const contentH = getContentHeight()
-		const mounted = totalCountRef.current - mountStartRef.current
+		const mounted = totalCountRef.current - mountStartPosRef.current
 		return mounted > 0 && contentH > 0 ? contentH / mounted : 200
 	}, [getContentHeight])
 
@@ -2932,12 +2992,14 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		const contentH = getContentHeight()
 		const target = scrollEl.clientHeight * VIEWPORT_FILL_FACTOR
 
-		if (contentH < target && mountStart > 0) {
+		if (contentH < target && mountStartPos > 0) {
 			const deficit = target - contentH
 			const batch = Math.max(1, msgsForPx(deficit))
-			setMountStart(Math.max(0, mountStart - batch))
+			setMountStartByPositions(position => position - batch)
+		} else if (contentH < target && messageWindowHasOlder && !messageWindowLoadingOlder) {
+			void loadOlderMessages()
 		}
-	}, [mountStart, totalCount, isActive, scrollContainerRef, getContentHeight, msgsForPx])
+	}, [mountStartPos, totalCount, isActive, scrollContainerRef, getContentHeight, msgsForPx, messageWindowHasOlder, messageWindowLoadingOlder, loadOlderMessages, setMountStartByPositions])
 
 	// ResizeObserver: sync wrapper height + scrollTop when content resizes
 	// (e.g., LaTeX rendering, LazyBlockCode placeholder → Monaco swap).
@@ -2958,8 +3020,12 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 			const target = scrollEl.clientHeight * VIEWPORT_FILL_FACTOR
 
 			// Enforce 3-viewport invariant on resize (e.g. sidebar width change)
-			if (contentH < target && mountStartRef.current > 0) {
-				flushSync(() => setMountStart(Math.max(0, mountStartRef.current - 1)))
+			if (contentH < target && mountStartPosRef.current > 0) {
+				flushSync(() => setMountStartByPositions(position => position - 1))
+				return
+			}
+			if (contentH < target && hasOlderRef.current) {
+				void loadOlderMessages()
 				return
 			}
 
@@ -3017,8 +3083,12 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 			const contentH = contentEl.offsetHeight
 			const target = scrollEl.clientHeight * VIEWPORT_FILL_FACTOR
 			// Enforce 3-viewport invariant when viewport grows
-			if (contentH < target && mountStartRef.current > 0) {
-				flushSync(() => setMountStart(Math.max(0, mountStartRef.current - 1)))
+			if (contentH < target && mountStartPosRef.current > 0) {
+				flushSync(() => setMountStartByPositions(position => position - 1))
+				return
+			}
+			if (contentH < target && hasOlderRef.current) {
+				void loadOlderMessages()
 				return
 			}
 			// If was at bottom, snap back to bottom
@@ -3032,7 +3102,7 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		scrollRo.observe(scrollEl)
 
 		return () => { contentRo.disconnect(); scrollRo.disconnect() }
-	}, [scrollContainerRef, captureAnchor, traceRo])
+	}, [scrollContainerRef, captureAnchor, traceRo, loadOlderMessages, setMountStartByPositions])
 
 	const expandUp = useCallback(() => {
 		const scrollEl = scrollContainerRef.current
@@ -3044,10 +3114,8 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		// layout effect (scrollTop compensation) still run synchronously
 		// after commit. Safe because expand triggers 1 viewport from the
 		// top, so the user won't reach the unmounted area before commit.
-		startTransition(() => setMountStart(prev => Math.max(0, prev - batch)))
-	}, [scrollContainerRef, msgsForPx])
-
-	const hasMore = mountStart > 0
+		startTransition(() => setMountStartByPositions(position => position - batch))
+	}, [scrollContainerRef, msgsForPx, setMountStartByPositions])
 
 	const trimFromTop = useCallback(() => {
 		const el = scrollContainerRef.current
@@ -3086,9 +3154,9 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		}
 
 		if (removeCount > 0) {
-			setMountStart(prev => Math.min(prev + removeCount, Math.max(0, totalCountRef.current - 1)))
+			setMountStartByPositions(position => position + removeCount)
 		}
-	}, [scrollContainerRef])
+	}, [scrollContainerRef, setMountStartByPositions])
 
 	// Sticky question header: shows the last user message that scrolled
 	// above the viewport top. Updated via direct DOM manipulation to avoid
@@ -3107,12 +3175,13 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		let nextUserMsgTop = Infinity
 
 		// Check trimmed messages (not in DOM, definitely above viewport)
-		const ms = mountStartRef.current
+		const ms = mountStartPosRef.current
 		const msgs = previousMessagesRef.current
+		const indices = windowIndicesRef.current
 		for (let i = ms - 1; i >= 0; i--) {
 			const m = msgs[i]
 			if (m?.role === 'user') {
-				activeIdx = i
+				activeIdx = indices[i] ?? i
 				activeContent = m.displayContent || ''
 				break
 			}
@@ -3182,7 +3251,16 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 			return false
 		}
 		const onWheel = (e: WheelEvent) => {
-			if (e.deltaY < 0 && el.scrollTop > 0 && !isInsideInnerScroller(e.target)) isAtBottomRef.current = false
+			if (e.deltaY < 0 && !isInsideInnerScroller(e.target)) {
+				if (el.scrollTop > 0) isAtBottomRef.current = false
+				// A wheel at the very top emits no further scroll event once the
+				// scroller is at 0. Keep expanding the mounted slice and then page
+				// older history from the controller instead of getting stuck there.
+				if (el.scrollTop <= 1) {
+					if (mountStartPosRef.current > 0) expandUp()
+					else if (hasOlderRef.current) void loadOlderMessages()
+				}
+			}
 		}
 		el.addEventListener('wheel', onWheel, { passive: true })
 
@@ -3219,9 +3297,15 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 
 				updateStickyQuestion(el)
 
-				if (scrollingUp && currScrollTop < el.clientHeight && mountStartRef.current > 0) {
-					expandUp()
-					return
+				if (scrollingUp && currScrollTop < el.clientHeight) {
+					if (mountStartPosRef.current > 0) {
+						expandUp()
+						return
+					}
+					if (hasOlderRef.current) {
+						void loadOlderMessages()
+						return
+					}
 				}
 				if (scrollingDown && currScrollTop > el.clientHeight * 3) {
 					// Skip trim when we were at the bottom — auto-scroll
@@ -3240,7 +3324,7 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 			el.removeEventListener('scroll', onScroll)
 			el.removeEventListener('wheel', onWheel)
 		}
-	}, [scrollContainerRef, expandUp, updateStickyQuestion, trimFromTop, captureAnchor])
+	}, [scrollContainerRef, expandUp, updateStickyQuestion, trimFromTop, captureAnchor, loadOlderMessages])
 
 	// Trim old messages from the top when streaming completes. The scroll
 	// handler skips trim when at the bottom (to avoid desyncing auto-scroll
@@ -3267,101 +3351,45 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 		})
 	}, [isActive, scrollContainerRef, updateStickyQuestion])
 
-	// Clamp mountStart when totalCount shrinks (message list shrink)
+	// Keep the global mount start valid when a destructive edit or truncation
+	// removes messages. Prepending an older page keeps the same global indices,
+	// so this is a no-op for paging and scroll stays anchored.
 	useEffect(() => {
-		setMountStart(prev => Math.min(prev, Math.max(0, totalCount - 1)))
-	}, [totalCount])
+		setMountStartState(previous => {
+			if (previous === null || messageIndices.length === 0) return null
+			const position = positionAtOrAfter(messageIndices, previous)
+			return messageIndices[position]
+		})
+	}, [messageIndices])
 
-	// Incremental JSX cache for the mounted slice. When only messages are
-	// appended (streaming commit) and mountStart hasn't changed, reuse
-	// existing elements and only createElement for the new ones.
-	const prevMsgCacheRef = useRef<{ html: React.ReactNode[], len: number, mountStart: number, msgs: typeof previousMessages, threadId: string, scrollCb: typeof scrollToBottomCb, pendingIdx: typeof firstPendingToolRequestIdx, readOnly: boolean, compactBoundary: typeof compactionBoundaryIdx } | null>(null)
+	// JSX cache for the mounted slice. The controller publishes a fresh array on
+	// every commit (including a page prepend), so cache identity is the slice and
+	// its global mount start rather than the local array position.
+	const prevMsgCacheRef = useRef<{ html: React.ReactNode[], msgs: typeof previousMessages, indices: typeof messageIndices, mountStartPos: number, threadId: string, scrollCb: typeof scrollToBottomCb, pendingIdx: typeof firstPendingToolRequestIdx, readOnly: boolean, compactBoundary: typeof compactionBoundaryIdx } | null>(null)
 
 	const previousMessagesHTML = (() => {
 		const cache = prevMsgCacheRef.current
 		const depsMatch = cache
 			&& cache.threadId === threadId
 			&& cache.msgs === previousMessages
-			&& cache.mountStart === mountStart
+			&& cache.indices === messageIndices
+			&& cache.mountStartPos === mountStartPos
 			&& cache.scrollCb === scrollToBottomCb
 			&& cache.pendingIdx === firstPendingToolRequestIdx
 			&& cache.readOnly === threadIsReadOnly
 			&& cache.compactBoundary === compactionBoundaryIdx
 
-		if (depsMatch && previousMessages.length === cache.len) {
+		if (depsMatch) {
 			return cache.html
 		}
 
-		// Incremental append: same mountStart, just more messages at the end
-		if (depsMatch && previousMessages.length > cache.len) {
-			const newElements: React.ReactNode[] = []
-			for (let i = cache.len; i < previousMessages.length; i++) {
-				newElements.push(<ChatBubble
-					key={i}
-					chatMessage={previousMessages[i]}
-					messageIdx={i}
-					isCommitted={true}
-					chatIsRunning={undefined}
-					threadId={threadId}
-					_scrollToBottom={scrollToBottomCb}
-					firstPendingToolRequestIdx={firstPendingToolRequestIdx}
-					threadIsReadOnly={threadIsReadOnly}
-					compactionBoundaryIdx={compactionBoundaryIdx}
-				/>)
-			}
-			const merged = [...cache.html, ...newElements]
-			cache.html = merged
-			cache.len = previousMessages.length
-			cache.msgs = previousMessages
-			return merged
-		}
-
-		// mountStart changed but messages array is the same — trim/extend
-		// at the edges instead of rebuilding everything. Keys stay the same
-		// for existing elements so React skips reconciliation on them.
-		const c = cache
-		if (c && c.msgs === previousMessages && previousMessages.length === c.len) {
-			const oldStart = c.mountStart
-			const newStart = mountStart
-			if (oldStart === newStart) {
-				return c.html
-			}
-
-			let result: React.ReactNode[]
-			if (newStart > oldStart) {
-				// Scrolled down — remove elements from the front
-				result = c.html.slice(newStart - oldStart)
-			} else {
-				// Scrolled up — prepend new elements at the front
-				const prefix: React.ReactNode[] = []
-				for (let i = newStart; i < oldStart; i++) {
-					prefix.push(<ChatBubble
-						key={i}
-						chatMessage={previousMessages[i]}
-						messageIdx={i}
-						isCommitted={true}
-						chatIsRunning={undefined}
-						threadId={threadId}
-						_scrollToBottom={scrollToBottomCb}
-						firstPendingToolRequestIdx={firstPendingToolRequestIdx}
-						threadIsReadOnly={threadIsReadOnly}
-						compactionBoundaryIdx={compactionBoundaryIdx}
-					/>)
-				}
-				result = [...prefix, ...c.html]
-			}
-			c.html = result
-			c.mountStart = mountStart
-			return result
-		}
-
-		// Full rebuild: msgs reference changed (e.g. compaction)
 		const result: React.ReactNode[] = []
-		for (let i = mountStart; i < previousMessages.length; i++) {
-		result.push(<ChatBubble
-			key={i}
-			chatMessage={previousMessages[i]}
-				messageIdx={i}
+		for (let i = mountStartPos; i < previousMessages.length; i++) {
+			const globalIndex = messageIndices[i] ?? i
+			result.push(<ChatBubble
+				key={globalIndex}
+				chatMessage={previousMessages[i]}
+				messageIdx={globalIndex}
 				isCommitted={true}
 				chatIsRunning={undefined}
 				threadId={threadId}
@@ -3372,11 +3400,12 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 			/>)
 		}
 
-		prevMsgCacheRef.current = { html: result, len: previousMessages.length, mountStart, msgs: previousMessages, threadId, scrollCb: scrollToBottomCb, pendingIdx: firstPendingToolRequestIdx, readOnly: threadIsReadOnly, compactBoundary: compactionBoundaryIdx }
+		prevMsgCacheRef.current = { html: result, msgs: previousMessages, indices: messageIndices, mountStartPos, threadId, scrollCb: scrollToBottomCb, pendingIdx: firstPendingToolRequestIdx, readOnly: threadIsReadOnly, compactBoundary: compactionBoundaryIdx }
 		return result
 	})()
 
-	const streamingChatIdx = previousMessages.length
+	const streamingChatIdx = messageWindow?.nextIndex
+		?? (messageIndices.length > 0 ? messageIndices[messageIndices.length - 1] + 1 : 0)
 
 	return (
 		<div
@@ -3412,6 +3441,19 @@ const ThreadMessagesView = React.memo(({ threadId, isActive, scrollContainerRef 
 				`}
 				style={{ overflowAnchor: 'none' } as React.CSSProperties}
 			>
+				{(messageWindowHasOlder || messageWindowLoadingOlder) && (
+					<div className='flex justify-center pb-2 shrink-0'>
+						<button
+							type='button'
+							data-void-load-older='true'
+							disabled={messageWindowLoadingOlder}
+							onClick={() => void loadOlderMessages()}
+							className='text-xs text-void-fg-3 hover:text-void-fg-1 disabled:opacity-60 cursor-pointer disabled:cursor-default'
+						>
+							{messageWindowLoadingOlder ? 'Loading older messages…' : 'Load older messages'}
+						</button>
+					</div>
+				)}
 				<div ref={spacerRef} style={{ flexShrink: 0 }}>
 					<div ref={contentRef} data-virtualized-content className='flex flex-col space-y-4'>
 						{previousMessagesHTML}
@@ -3633,7 +3675,7 @@ export const SidebarChat = () => {
 	const chatThreadsState = useChatThreadsState()
 
 	const currentThread = chatThreadsService.getCurrentThread()
-	const previousMessages = currentThread?.messages ?? []
+	const previousMessages = currentThread?.messageWindow?.messages ?? currentThread?.messages ?? []
 
 	const selections = currentThread.state.stagingSelections
 	const setSelections = (s: StagingSelectionItem[]) => { chatThreadsService.setCurrentThreadState({ stagingSelections: s }) }
@@ -4190,7 +4232,15 @@ export const SidebarChat = () => {
 				{canCompact && !showCompactDialog && (
 					<button
 						type='button'
-						onClick={() => setShowCompactDialog(true)}
+						onClick={() => {
+							// The preview is computed from the complete history, like the
+							// compaction itself. Materialize it before opening the dialog.
+							void chatThreadsService.ensureMessagesLoaded(currentThread.id).then(() => {
+								if (chatThreadsService.state.currentThreadId === currentThread.id) {
+									setShowCompactDialog(true)
+								}
+							})
+						}}
 						disabled={isCompacting}
 						className='flex items-center gap-1 text-xs text-void-fg-3 hover:text-void-fg-1 cursor-pointer disabled:opacity-50 disabled:cursor-default transition-colors'
 						data-tooltip-id='void-tooltip'

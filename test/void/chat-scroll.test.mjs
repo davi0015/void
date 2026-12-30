@@ -82,8 +82,18 @@ const inflateLastMessage = (page) => page.evaluate(() => {
 	if (last.role !== 'assistant') return
 	const extra = Array.from({ length: 40 }, (_, i) =>
 		`Extra paragraph ${i}. ${'lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor. '.repeat(3)}`).join('\n\n')
-	messages[lastIdx] = { ...last, displayContent: last.displayContent + '\n\n' + extra }
-	chat._setState({ allThreads: { ...chat.state.allThreads, [id]: { ...thread, messages } } })
+	const updated = { ...last, displayContent: last.displayContent + '\n\n' + extra }
+	messages[lastIdx] = updated
+	let messageWindow = thread.messageWindow
+	if (messageWindow) {
+		const windowPosition = messageWindow.indices.indexOf(lastIdx)
+		if (windowPosition >= 0) {
+			const windowMessages = messageWindow.messages.slice()
+			windowMessages[windowPosition] = updated
+			messageWindow = { ...messageWindow, messages: windowMessages }
+		}
+	}
+	chat._setState({ allThreads: { ...chat.state.allThreads, [id]: { ...thread, messages, ...(messageWindow ? { messageWindow } : {}) } } })
 })
 
 /** Scrolls to `top` and tags the first message crossing the viewport top. */
